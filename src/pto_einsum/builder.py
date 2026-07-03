@@ -74,7 +74,7 @@ class EinsumRecipe(TypedDict):
     bc_full_is_in0: bool # which raw operand is the full (contiguous) one
     bc_outer_dims: tuple      # OUTER axis sizes, outermost first
     bc_outer_bstride: tuple   # broadcast-operand element stride per OUTER axis
-    # Fused output permutation (drop Phase C). Set when free0/free1 are each a single
+    # Fused output permutation (drop the output transpose). Set when free0/free1 are each a single
     # axis and free1 is the innermost output axis: the Cube stores each tile straight
     # into res in permuted order. out_row_stride is res's free0 stride; the batch
     # arrays (inplace-axis sizes + res strides, out-natural order) decode the flat
@@ -84,7 +84,7 @@ class EinsumRecipe(TypedDict):
     out_n_batch: int
     out_batch_sizes: tuple
     out_batch_strides: tuple
-    # Direct-input matmul (drop Phase A). Two read modes, both requiring the
+    # Direct-input matmul (drop the input transpose). Two read modes, both requiring the
     # contraction innermost+contiguous on input0 (A read as a row-strided ND tile),
     # free0/free1 each a single axis, 16-aligned contraction (K==C) and full output
     # tiles. in_nt selects the input1 (B) orientation:
@@ -138,7 +138,7 @@ class EinsumBuilder:
         self._workspace = None  # persistent NPU workspace (lazily allocated in run)
         self._splitk = False    # split-K output needs zero-init (set in build())
         # Operand-swap state (set in parse_equation). When the natural operand order
-        # keeps a Phase C transpose but the swapped order exposes a fusible/identity
+        # keeps an output transpose but the swapped order exposes a fusible/identity
         # output, the recipe + codegen are built on the swapped operands and run()
         # feeds the two input tensors in swapped order. input_shapes stays the public
         # (user) order for validation; _exec_shapes is the order the kernel sees.
@@ -263,10 +263,10 @@ class EinsumBuilder:
         # Fused output permutation. When free0 (invariant0) and free1 (invariant1) are
         # each a single axis and free1 is the innermost output axis (res col stride 1),
         # the Cube can store each matmul tile straight into res in its permuted position
-        # — dropping Phase C, the second barrier and the ws_res buffer. The batch (inplace)
+        # — dropping the output transpose, the second barrier and the ws_res buffer. The batch (inplace)
         # axes decode the flat batch index `i` into a res base via their res strides; the
         # free0 axis gives the store row stride. Any other output (multi-axis free dim, or
-        # free1 not innermost) stays non-fusible and keeps the Phase C transpose.
+        # free1 not innermost) stays non-fusible and keeps the output transpose.
         out_identity = out_transpose_idx == tuple(range(len(out_transpose_idx)))
         fusible = (len(invariant0) == 1 and len(invariant1) == 1
                    and out.index(invariant1[0]) == len(out) - 1
@@ -288,7 +288,7 @@ class EinsumBuilder:
         else:
             fuse_fields = dict(_NO_FUSE)
 
-        # Direct-input matmul (skip Phase A). Both read modes require the contraction
+        # Direct-input matmul (skip the input transpose). Both read modes require the contraction
         # axis to be the innermost (contiguous, stride 1) axis of input0 (A read as a
         # row-strided ND tile) and free0/free1 each a single axis. They differ in input1:
         #   NT (mode 1): contraction innermost on input1 too -> B read transposed via a
@@ -559,14 +559,14 @@ class EinsumBuilder:
         self.recipe = self.parse_recipe(self.equation, shape0, shape1)
         self._exec_shapes = (shape0, shape1)
 
-        # Operand-swap to drop a Phase C transpose. A two-operand contraction is
+        # Operand-swap to drop an output transpose. A two-operand contraction is
         # commutative (Σ_k in0·in1 == Σ_k in1·in0) and parse_recipe builds a correct
         # recipe for either operand order, differing only in which free axis is the
         # matmul's inner (N) dim. The Cube can store a tile straight into res (dropping
-        # Phase C, the second barrier and ws_res) only when the output's innermost axis
+        # the output transpose, the second barrier and ws_res) only when the output's innermost axis
         # is the *second* operand's free axis (free1 innermost) — see FusibleOutputPerm.
         # So when the natural order leaves that axis on operand0 (free0 innermost, output
-        # kept on the Phase C path), feeding the operands swapped moves it to operand1
+        # kept on the output-transpose path), feeding the operands swapped moves it to operand1
         # and the fused store fires. Adopt the swap only when it turns a non-fusible,
         # non-identity matmul output into a fusible (or identity) one, so it can never
         # regress the identity-output or already-fusible fast paths, and never changes
@@ -685,7 +685,7 @@ class EinsumBuilder:
     def compile(self):
         os.makedirs(self.target_dir, exist_ok=True)
 
-        # Optional extra compiler flags (e.g. -DEINSUM_PHASE_STOP=N for the phase-overlap
+        # Optional extra compiler flags (e.g. -DEINSUM_STAGE_STOP=N for the stage-overlap
         # profiler). Unset in normal use -> empty, so filenames and the compile command
         # are byte-identical to before. When set, they are folded into the cached
         # filename so distinct define-sets don't collide on one .so.

@@ -10,7 +10,7 @@ namespace pto_einsum {
 // Width budget (elems/row) for one GM->GM copy chunk through UB. A hardcoded 128
 // was far too small: at fp16 that is a 256-byte DMA per chunk, so a wide contiguous
 // run is split into many minuscule transfers, each carrying a full RAW/WAR pipe sync
-// — starving the MTE engine (measured: the strided-gather Phase A is gather-DMA-bound,
+// — starving the MTE engine (measured: the strided-gather input transpose is gather-DMA-bound,
 // and a single wide chunk is ~2.9x faster on wide inner runs). Size the copy tile to
 // the run width, capped here to a fixed UB byte budget (~16 KB: 8192 fp16 / 4096 fp32
 // elems) so a single UB tile stays modest. Narrow runs (e.g. head_dim) size below the
@@ -337,7 +337,7 @@ AICORE inline void transpose_nd_copy_inline(__gm__ const data_T* src, __gm__ dat
     // Double-buffered GM->GM copy: ping-pong two UB tiles so the MTE2 load of chunk
     // k+1 overlaps the MTE3 store of chunk k. The single-buffer copy_chunk_through_ub
     // forces next-load-waits-this-store (WAR) every chunk, fully serialising the two
-    // memory engines -- which is the bulk of Phase A for the strided gather (each run
+    // memory engines -- which is the bulk of the input transpose for the strided gather (each run
     // is a separate tiny gated DMA). Here the WAR wait is deferred two chunks (the
     // reload of a buffer waits only ITS own prior store), so loads run ahead of stores.
     // Mirrors the deep-matmul L1 pipeline idiom (parity p, e_raw/e_war, drain at end).
@@ -448,7 +448,7 @@ AICORE inline void ttrans_block_inline(__gm__ const data_T* src, __gm__ data_T* 
 // The GM windows carry the *real* dims (DYNAMIC Shape set to rb/cb), not the padded
 // BR/BC tile size, so a partial sub-block transfers exactly its valid region -- a
 // static BR x BC window would over-read the source and over-write neighbouring
-// output rows (mirrors the matmul's "GM windows carry real dims", Phase B).
+// output rows (mirrors the matmul's "GM windows carry real dims", the matmul stage).
 template <typename data_T, unsigned BR, unsigned BC, unsigned SRC_RS, unsigned DST_RS>
 AICORE inline void ttrans_block_dyn_inline(__gm__ const data_T* src, __gm__ data_T* dst,
                                            unsigned rb, unsigned cb) {

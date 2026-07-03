@@ -25,7 +25,7 @@ einsum_config_template = """struct config_einsum {{
     static const unsigned tile_n = {tile_n};
     static const unsigned tile_k = {tile_k};
 
-    // Fused output permutation (drop Phase C). When the output's free0/free1 are each
+    // Fused output permutation (drop the output transpose). When the output's free0/free1 are each
     // a single axis and free1 is the innermost output axis (res col stride 1), the
     // Cube store lands each tile straight into res in permuted order. out_fusible is
     // 0/1; out_row_stride is res's free0 (row) stride; the batch arrays decode the
@@ -37,12 +37,12 @@ einsum_config_template = """struct config_einsum {{
     static constexpr unsigned out_batch_sizes[{NB}] = {{{out_batch_sizes}}};
     static constexpr unsigned out_batch_strides[{NB}] = {{{out_batch_strides}}};
 
-    // NT strided-input matmul (drop Phase A). When the contraction axis is the
+    // NT strided-input matmul (drop the input transpose). When the contraction axis is the
     // innermost (contiguous) axis of BOTH inputs and free0/free1 are each a single
     // axis (and K==C, full tiles), the Cube reads both operands straight from the raw
     // tensors in their natural strided layout — input0 as a row-strided ND tile,
-    // input1 transposed via a DN read (the flash Q@K^T pattern) — eliminating Phase A's
-    // transpose round-trip. in_nt selects the read modes: 1 = NT (B DN-transposed), 2 =
+    // input1 transposed via a DN read (the flash Q@K^T pattern) — eliminating the input
+    // transpose's round-trip. in_nt selects the read modes: 1 = NT (B DN-transposed), 2 =
     // NN-strided (B ND with a strided K row), 3 = TN (A DN-transposed: free0 contiguous,
     // contraction strided by in0_k_stride; B NN-strided). in0_row_stride / in1_col_stride
     // are the source element strides of free0 (input0) / free1 (input1); in0_k_stride /

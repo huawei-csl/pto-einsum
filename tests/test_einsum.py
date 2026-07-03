@@ -1,7 +1,7 @@
 """Base einsum suite: general end-to-end correctness, aiming to exercise every
 kernel routing/tiling branch. The cases are grouped by the path they hit:
 identity-layout matmul, transposed inputs (2D / blocked TTRANS), non-identity
-output (Phase C), batched (I>1), non-16-aligned contraction (K!=C), elementwise
+output (output transpose), batched (I>1), non-16-aligned contraction (K!=C), elementwise
 Hadamard, degenerate free dims (outer/dot/matrix-vector), thin+large-K split-K,
 and partial output tiles / tile grids -- plus builder reuse, input validation,
 cleanup, and the known-unsupported cases (skipped, with their loud-failure
@@ -45,15 +45,15 @@ from pto_einsum import einsum, EinsumBuilder
     # partial M grid from i=500), distributed across all Vector lanes.
     ("ji, jk -> ik", (512, 500), (512, 64)),
 
-    # --- non-identity output permutation (Phase C transpose runs) ---
+    # --- non-identity output permutation (output transpose runs) ---
     ("ij, jk -> ki", (32, 64), (64, 48)),          # output transposed (free1 not innermost
-                                                   # -> non-fusible, keeps Phase C)
+                                                   # -> non-fusible, keeps the output transpose)
     # custom index layouts (transposed inputs and/or output)
     ("ai, ja -> ij", (32, 16), (64, 32)),
     ("abc, cd -> abd", (32, 16, 32), (32, 64)),    # multi-axis free0 -> non-fusible
 
     # --- fused output permutation (free0/free1 single axes, free1 innermost in res) ---
-    # The Cube store lands each tile straight into res, dropping Phase C. The dominant
+    # The Cube store lands each tile straight into res, dropping the output transpose. The dominant
     # attention contractions: batched over (b,h), so the store row stride is H*T (!= L1).
     ("bshd, bthd -> bsht", (2, 128, 4, 64), (2, 128, 4, 64)),   # ->bsht, K==C
     ("bshd, bthd -> bsht", (2, 64, 4, 32), (2, 96, 4, 32)),     # asymmetric S!=T, sub-tile
@@ -74,7 +74,7 @@ from pto_einsum import einsum, EinsumBuilder
 
     # --- NT strided-input matmul (contraction innermost+contiguous both inputs) ---
     # The Cube reads both operands straight from the raw tensors (input0 row-strided,
-    # input1 DN-transposed), dropping Phase A entirely. These are the GDN attention
+    # input1 DN-transposed), dropping the input transpose entirely. These are the GDN attention
     # contractions; free1 innermost in res so the fused output store composes with NT.
     ("bihd, bjhd -> bihj", (2, 128, 16, 128), (2, 128, 16, 128)),  # kkt: NT + fused out, full 128^3
     ("bihd, bjhd -> bihj", (4, 128, 4, 128), (4, 128, 4, 128)),    # fewer heads
@@ -274,7 +274,7 @@ def test_pipelined_matmul_deterministic(dtype):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
 def test_nt_strided_input_deterministic(dtype):
-    # NT strided-input path (Phase A dropped: input0 read row-strided, input1 read
+    # NT strided-input path (input transpose dropped: input0 read row-strided, input1 read
     # transposed via Layout::DN straight from GM). The kkt contraction routes NT through
     # the cross-tile pipelined loop (batch (b,h)=2*16=32 tiles >= MIN_TILES, nKd==1) and
     # also fires the fused output store -- so this pins both that the NT strided read is
@@ -306,7 +306,7 @@ def test_nt_strided_input_deterministic(dtype):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
 def test_nn_strided_input_deterministic(dtype):
-    # NN-strided direct-input path (Phase A dropped: input0 read row-strided, input1 read
+    # NN-strided direct-input path (input transpose dropped: input0 read row-strided, input1 read
     # as Layout::ND with a STRIDED K row -- the head axis interleaves between the
     # contraction j and the free e). The wy_fast contraction routes through the cross-tile
     # pipelined loop and fires the fused output store. Pins that the strided-K right-operand
@@ -336,7 +336,7 @@ def test_nn_strided_input_deterministic(dtype):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
 def test_tn_strided_input_deterministic(dtype):
-    # TN direct-input path (Phase A dropped: contraction v is the OUTER/strided axis on
+    # TN direct-input path (input transpose dropped: contraction v is the OUTER/strided axis on
     # both inputs, so input0 is read TRANSPOSED via Layout::DN -- free0 d contiguous, K=v
     # strided -- paired with the NN-strided input1 read). The chunk_h kv contraction routes
     # through the cross-tile pipelined loop and fires the fused output store. Pins that the
@@ -366,7 +366,7 @@ def test_tn_strided_input_deterministic(dtype):
 
 @pytest.mark.parametrize("equation, shape0, shape1, expect_fusible", [
     # Fusible: free0/free1 each a single axis and free1 is the innermost output axis,
-    # so the Cube stores each tile straight into res (§2.9) -- Phase C dropped.
+    # so the Cube stores each tile straight into res (§2.9) -- output transpose dropped.
     ("bshd, bthd -> bsht", (2, 128, 4, 64), (2, 128, 4, 64), 1),   # attention scores
     ("bihd, bjhd -> bihj", (4, 128, 4, 128), (4, 128, 4, 128), 1), # GDN kkt (composes with NT)
     # Non-fusible: identity output (its own fast path) and a transposed output whose
@@ -378,7 +378,7 @@ def test_fused_output_gate(equation, shape0, shape1, expect_fusible):
     # Proven-teeth gate for the fused output store (§2.9), the analogue of the
     # `in_nt = N` read-mode gates above: assert the generated config actually selects
     # (or rejects) the fused store, so a codegen change that silently drops a fusible
-    # output back onto the slower Phase C path -- still *correct*, so the correctness
+    # output back onto the slower output-transpose path -- still *correct*, so the correctness
     # cases would not catch it -- fails loudly here. Also pins correctness on each case.
     if TEST_DEVICE != "npu":
         pytest.skip("fused output store is an NPU codegen path")

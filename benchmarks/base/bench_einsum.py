@@ -126,7 +126,7 @@ BENCHMARKS = {
         "sizes": [8, 16, 32, 64],
         "make": lambda a: ((a, 64, 128), (128, 256), str(a)),
     },
-    # --- direct strided-input reads (Phase A dropped): the GDN attention contraction
+    # --- direct strided-input reads (input transpose dropped): the GDN attention contraction
     # shapes, swept by the folded batch count (b = B*n_chunks). These fire the same fast
     # paths the complex/gdn example uses, but in the base suite so they are exercised
     # standalone: kkt -> NT (in_nt=1, B DN-transposed), wy_fast -> NN-strided (in_nt=2,

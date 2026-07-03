@@ -29,7 +29,7 @@ namespace pto_einsum {
 // kernel, the batched scheduler, and the host/kernel split-K eligibility check, so
 // they all agree on the padded dims, tile clamps, tile counts, and split-K
 // geometry. Mirrors the fractal-alignment (M/K/N = ⌈dim/16⌉·16) and tile-clamp
-// (min(config, padded-dim)) rules described in Phase B.
+// (min(config, padded-dim)) rules described in the matmul stage.
 template <typename CONFIG_T>
 struct MatmulGeom {
     static constexpr unsigned L0 = CONFIG_T::n_free0;
@@ -67,7 +67,7 @@ struct MatmulGeom {
 // Fused output permutation gate. When the einsum output's free0/free1 are each a
 // single axis and free1 is the innermost output axis (res col stride 1), the Cube's
 // fixpipe store can land each validM x validN tile straight into `res` at its permuted
-// position — dropping Phase C, the second SyncAll and the ws_res buffer. The host
+// position — dropping the output transpose, the second SyncAll and the ws_res buffer. The host
 // emits the decode data (out_fusible, out_row_stride = res free0 stride, the inplace
 // axes' sizes + res strides) into config_einsum; this struct surfaces it to the kernel
 // (a struct of static constexpr, not a constexpr function, so device code can read it).
@@ -82,7 +82,7 @@ struct FusibleOutputPerm {
 // NT strided-input gate. When the host marks the config NT-eligible (contraction axis
 // innermost+contiguous on both inputs, single free0/free1 axes — see builder.parse_recipe),
 // the matmul reads both operands straight from the raw tensors in their natural strided
-// layout, dropping Phase A: input0 as a row-strided ND tile (free0 row stride
+// layout, dropping the input transpose: input0 as a row-strided ND tile (free0 row stride
 // `row_stride0`, contraction contiguous), input1 transposed via a DN read (contraction
 // contiguous == K innermost, free1 col stride `col_stride1`). The flat batch index decodes
 // into each operand's source base via the inplace-axis sizes + per-operand source strides.
@@ -273,8 +273,8 @@ AICORE inline void matmul_one_tile_inline(__gm__ const data_T* ws0, __gm__ const
 // multiple of 16 dividing K whose ping-pong Left/Right tiles fit their 64 KB L0
 // banks. Kd is the L1 chunk depth: the largest multiple of Kq dividing K whose
 // double-buffered A+B Mat tiles fit the 512 KB CBUF. Both divide K exactly, so the
-// chunk loop (K/Kd) and phase loop (Kd/Kq) are clean; awkward/small K collapses
-// gracefully to Kd==Kq==K (a single chunk, single phase = the plain matmul).
+// chunk loop (K/Kd) and step loop (Kd/Kq) are clean; awkward/small K collapses
+// gracefully to Kd==Kq==K (a single chunk, single step = the plain matmul).
 AICORE inline constexpr unsigned deep_pick_kq(unsigned Mt, unsigned Nt, unsigned K, unsigned ds) {
     unsigned capA = 65536u / (2u * Mt * ds);
     unsigned capB = 65536u / (2u * Nt * ds);
@@ -329,7 +329,7 @@ struct MatmulPipeline {
         (G::total_tiles >= MIN_TILES);
 };
 
-// Compile-time gate self-test (Phase 2 hardening). The cross-tile loop's win is
+// Compile-time gate self-test (hardening pass). The cross-tile loop's win is
 // invisible to a correctness check (the deep per-tile path is also correct), so a
 // future change to deep_pick_kq/kd, MatmulGeom, or the predicate could silently stop
 // routing the batched-tiny regime through it with no test failing. These static_asserts
@@ -375,7 +375,7 @@ static_assert(!MatmulPipeline<float, Cfg<200, 128, 128, 64, 128>>::PIPELINE_TILE
 //   1. L1 chunk reuse: A [Mt,Kd] and B [Kd,Nt] are loaded once per Kd-chunk and
 //      TEXTRACTed into nP=Kd/Kq L0 sub-tiles, amortizing the big GM->L1 transfers.
 //   2. L0 ping-pong: the L0 Left/Right tiles double-buffer, so the TEXTRACT of the
-//      next phase (MTE1) overlaps the TMATMUL of the current phase (M) instead of
+//      next step (MTE1) overlaps the TMATMUL of the current step (M) instead of
 //      serializing. The L1 A/B chunks also double-buffer to prefetch chunk c+1's
 //      GM->L1 load under chunk c's compute.
 // Each tile is self-contained (inits its event flags, drains them before the
@@ -417,10 +417,10 @@ AICORE inline void matmul_one_tile_deep(__gm__ const data_T* ws0, __gm__ const d
         constexpr unsigned Kq  = deep_pick_kq(Mt, Nt, K, ds);
         constexpr unsigned Kd  = deep_pick_kd(Mt, Nt, K, Kq, ds);
         constexpr unsigned nKd = K / Kd;   // L1 chunk count
-        constexpr unsigned nP  = Kd / Kq;  // L0 phases per chunk
+        constexpr unsigned nP  = Kd / Kq;  // L0 steps per chunk
 
         // Direct strided-input: read both operands straight from the raw tensors (no
-        // Phase A). A is always a row-strided ND tile (free0 row stride NtIn::row_stride0,
+        // the input transpose). A is always a row-strided ND tile (free0 row stride NtIn::row_stride0,
         // contraction contiguous). B has two read modes:
         //   NT (NtIn::dn): transposed via Layout::DN (contraction contiguous == K
         //       innermost, B_K_STRIDE=1, free1 col stride NtIn::col_stride1, ColMajor tile).
@@ -580,7 +580,7 @@ AICORE inline void matmul_one_tile_deep(__gm__ const data_T* ws0, __gm__ const d
                 unsigned pp = gphase & 1;
                 event_t l0f = pp ? EVENT_ID1 : EVENT_ID0;
 
-                wait_flag(PIPE_M, PIPE_MTE1, l0f);              // L0[pp] free (matmul 2 phases ago)
+                wait_flag(PIPE_M, PIPE_MTE1, l0f);              // L0[pp] free (matmul 2 steps ago)
                 TEXTRACT(a_l0[pp], a_l1[cur], 0, p * Kq);
                 TEXTRACT(b_l0[pp], b_l1[cur], p * Kq, 0);
                 if (p == nP - 1) {                              // last extract frees this L1 chunk
@@ -679,7 +679,7 @@ AICORE inline void matmul_tile_loop_pipelined(__gm__ const data_T* ws0, __gm__ c
         constexpr unsigned ds  = sizeof(data_T);
         constexpr unsigned Kq  = P::Kq;
         constexpr unsigned Kd  = P::Kd;     // == K (nKd==1)
-        constexpr unsigned nP  = Kd / Kq;   // L0 compute phases per tile
+        constexpr unsigned nP  = Kd / Kq;   // L0 compute steps per tile
         static_assert(P::nKd == 1u, "pipelined tile loop requires single-chunk (nKd==1) tiles");
 
         if (start >= end) return;

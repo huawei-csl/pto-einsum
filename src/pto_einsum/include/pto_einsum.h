@@ -1,5 +1,5 @@
 #pragma once
-// Fused einsum pipeline entrypoint. The implementation is split across phase
+// Fused einsum pipeline entrypoint. The implementation is split across per-stage
 // headers; this file wires them together and defines the single fused kernel
 // (transpose -> matmul -> transpose) plus the host setup/exec/teardown ABI.
 #include "pto_einsum_utils.h"
@@ -15,38 +15,40 @@ extern "C" int32_t rtGetC2cCtrlAddr(uint64_t* addr, uint32_t* len);
 
 namespace pto_einsum {
 
-// Phase-profiling gate (Plan 0, transpose↔matmul overlap study). EINSUM_PHASE_STOP
-// caps which fused phases execute their *compute* body, while the cross-core
+// Stage-profiling gate (Plan 0, transpose↔matmul overlap study). EINSUM_STAGE_STOP
+// caps which fused stages execute their *compute* body, while the cross-core
 // SyncAll barriers always run, so the launch/barrier structure is identical across
-// stop levels and the per-phase wall-time isolates by subtraction:
+// stop levels and the per-stage wall-time isolates by subtraction:
 //   0 = barriers only (fixed launch+barrier overhead F)
-//   1 = + Phase A (input transposes)        -> t(1)-t(0) = T_A
-//   2 = + Phase B (Cube matmul)             -> t(2)-t(1) = T_B
-//   3 = + Phase C (output transpose) [full] -> t(3)-t(2) = T_C
+//   1 = + input transpose                    -> t(1)-t(0) = T_in
+//   2 = + matmul (Cube)                       -> t(2)-t(1) = T_mm
+//   3 = + output transpose [full]             -> t(3)-t(2) = T_out
 // Default 3 reproduces the production kernel exactly (every body enabled), so this
-// is a no-op unless a profiler build passes -DEINSUM_PHASE_STOP=N.
-#ifndef EINSUM_PHASE_STOP
-#define EINSUM_PHASE_STOP 3
+// is a no-op unless a profiler build passes -DEINSUM_STAGE_STOP=N.
+#ifndef EINSUM_STAGE_STOP
+#define EINSUM_STAGE_STOP 3
 #endif
 
 // ─── Fused single-kernel einsum ──────────────────────────────────────────────
 // One mix-kernel launch (AIC + AIV) runs the whole pipeline, with full
-// cross-core barriers between phases:
-//   [Vec ]  Phase A: transpose data0->ws0, data1->ws1
+// cross-core barriers between stages:
+//   [Vec ]  input transpose: data0->ws0, data1->ws1
 //   -- SyncAll<false>() --   Vec -> Cube
-//   [Cube]  Phase B: ws0 @ ws1 -> ws_res
+//   [Cube]  matmul: ws0 @ ws1 -> ws_res
 //   -- SyncAll<false>() --   Cube -> Vec
-//   [Vec ]  Phase C: transpose ws_res->res
+//   [Vec ]  output transpose: ws_res->res
 // Vec distributes work over block_num*2 sub-block lanes; Cube over block_num.
 //
 // When the output permutation is identity (ij,jk->ik, bij,bjk->bik, … — the common
-// case) Phase C is a plain copy, so the Cube writes straight to res and the second
-// barrier + Phase C are dropped entirely (and ws_res is not even allocated).
+// case) the output transpose is a plain copy, so the Cube writes straight to res and
+// the second barrier + output transpose are dropped entirely (and ws_res is not even
+// allocated).
 // Identity-input fast path — the input-side mirror of the identity-output skip above.
 // When an input's transpose is the identity AND the contraction needs no padding
-// (K==C), its workspace copy is byte-identical to the raw tensor, so Phase A's copy is
-// pure overhead (it dominates the fused kernel on plain matmuls); the matmul then reads
-// data0/data1 directly. A struct of static constexpr flags — not a constexpr function,
+// (K==C), its workspace copy is byte-identical to the raw tensor, so the input
+// transpose's copy is pure overhead (it dominates the fused kernel on plain matmuls);
+// the matmul then reads data0/data1 directly. A struct of static constexpr flags —
+// not a constexpr function,
 // which would default to host-only and be uncallable from the __global__ kernel — so
 // host (setup/exec, workspace layout) and device (kernel, gating) always agree.
 template <typename CONFIG_T>
@@ -71,19 +73,20 @@ __global__ AICORE void einsum_fused_kernel(
 
     constexpr bool OUT_IDENTITY = IsIdentityPerm<typename CONFIG_T::tpose_out_conf>::value;
     // Fused output permutation: the Cube store lands each tile straight into res in
-    // permuted order, so (like identity output) Phase C and the second barrier drop and
-    // ws_res is not allocated. OUT_DIRECT covers both "matmul writes res directly" cases.
+    // permuted order, so (like identity output) the output transpose and the second
+    // barrier drop and ws_res is not allocated. OUT_DIRECT covers both "matmul writes
+    // res directly" cases.
     constexpr bool FUSE_OUT = FusibleOutputPerm<CONFIG_T>::value && !OUT_IDENTITY;
     constexpr bool OUT_DIRECT = OUT_IDENTITY || FUSE_OUT;
     // Inputs whose copy into the workspace is redundant (identity perm + K==C) are
-    // read straight from data0/data1; their Phase A transpose is skipped below.
+    // read straight from data0/data1; their input transpose is skipped below.
     constexpr bool SKIP0 = EinsumSkip<CONFIG_T>::inp0;
     constexpr bool SKIP1 = EinsumSkip<CONFIG_T>::inp1;
     // NT strided-input: the contraction is innermost+contiguous on both inputs, so the
     // matmul reads them straight from data0/data1 in their natural strided layout (A
     // row-strided, B transposed via DN) — dropping BOTH input transposes. RD0/RD1 are
-    // the read-direct flags (skip Phase A and read the raw tensor) for each operand,
-    // covering the identity-skip and NT cases uniformly.
+    // the read-direct flags (skip the input transpose and read the raw tensor) for each
+    // operand, covering the identity-skip and NT cases uniformly.
     constexpr bool NT_IN = NtInput<CONFIG_T>::value;
     constexpr bool RD0 = SKIP0 || NT_IN;
     constexpr bool RD1 = SKIP1 || NT_IN;
@@ -108,12 +111,12 @@ __global__ AICORE void einsum_fused_kernel(
         unsigned lane = get_block_idx() * 2 + get_subblockid();
         unsigned nlanes = get_block_num() * 2;
 
-#if EINSUM_PHASE_STOP >= 1
+#if EINSUM_STAGE_STOP >= 1
         // input0's transpose output is [.., contract]; pad its innermost contract
         // dim C up to the fractal width K so the Cube reads a full K-wide A. The
         // pad is uniform across all I*L0 rows, so any batch count works directly.
         // RD0: ws0 would be a byte-identical copy (SKIP0) or the NT path reads data0
-        // strided — either way Phase A's transpose is redundant, read data0 directly.
+        // strided — either way the input transpose is redundant, read data0 directly.
         if constexpr (!RD0)
             transpose_inline<data_T, typename CONFIG_T::tpose_inp0_config, C, K>(data0, ws0, lane, nlanes);
 
@@ -124,7 +127,7 @@ __global__ AICORE void einsum_fused_kernel(
         // K*L1) — a contiguous write would mis-stride the batches. An identity input1
         // is the contiguous repack (batched_pad_copy_inline); a non-identity input1
         // transposes *and* row-pads (transpose_inline_rowpad). RD1: ws1 == data1 (skip)
-        // or the NT path reads data1 transposed (DN) straight from GM — no Phase A.
+        // or the NT path reads data1 transposed (DN) straight from GM — no input transpose.
         if constexpr (!RD1) {
             if constexpr (K != C && I > 1) {
                 if constexpr (IsIdentityPerm<typename CONFIG_T::tpose_inp1_config>::value) {
@@ -144,12 +147,12 @@ __global__ AICORE void einsum_fused_kernel(
                 transpose_inline<data_T, typename CONFIG_T::tpose_inp1_config>(data1, ws1, lane, nlanes);
             }
         }
-#endif  // EINSUM_PHASE_STOP >= 1
+#endif  // EINSUM_STAGE_STOP >= 1
     }
 
     SyncAll<false>();  // inputs transposed -> matmul
 
-#if EINSUM_PHASE_STOP >= 2
+#if EINSUM_STAGE_STOP >= 2
     if constexpr (DAV_CUBE) {
         // Identity output: the matmul's natural layout already is res, so write it
         // directly and skip the whole output-transpose pass below. SPLITK_ELIGIBLE
@@ -161,18 +164,18 @@ __global__ AICORE void einsum_fused_kernel(
         __gm__ const data_T* mmB = RD1 ? data1 : static_cast<__gm__ const data_T*>(ws1);
         batched_matmul_inline<data_T, CONFIG_T, SPLITK_ELIGIBLE, FUSE_OUT, NT_IN>(mmA, mmB, mm_out, get_block_idx(), get_block_num());
     }
-#endif  // EINSUM_PHASE_STOP >= 2
+#endif  // EINSUM_STAGE_STOP >= 2
 
     if constexpr (!OUT_DIRECT) {
         SyncAll<false>();  // matmul done -> output transpose
 
-#if EINSUM_PHASE_STOP >= 3
+#if EINSUM_STAGE_STOP >= 3
         if constexpr (DAV_VEC) {
             unsigned lane = get_block_idx() * 2 + get_subblockid();
             unsigned nlanes = get_block_num() * 2;
             transpose_inline<float, typename CONFIG_T::tpose_out_conf>(ws_res, res, lane, nlanes);
         }
-#endif  // EINSUM_PHASE_STOP >= 3
+#endif  // EINSUM_STAGE_STOP >= 3
     }
 }
 

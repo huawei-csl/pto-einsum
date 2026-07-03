@@ -112,7 +112,7 @@ class EinsumGDN:
                 # Emit the contraction directly in [b, i, h, j] order (head h second,
                 # key-row j innermost) instead of [b, i, j, h]+permute. With j (=free1)
                 # innermost the einsum output is fusible, so the Cube stores each tile
-                # straight to `out` and drops the Phase C transpose; it also folds away
+                # straight to `out` and drops the output transpose; it also folds away
                 # the trailing .permute(0,1,3,2) the [b,i,j,h] formulation needed. The
                 # gate / beta / causal-mask factors are built in the same [b,i,h,j] order.
                 qk = self._einsum("bihd, bjhd -> bihj", kc_exp, kc_exp)

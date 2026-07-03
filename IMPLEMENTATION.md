@@ -47,7 +47,7 @@ public surface below is stable, and changes to it are *demand-driven and deliber
   call; callers do not request them.
 
 **Internal (may change, behind the public surface):** everything in `pto_einsum.h`
-(tile sizes, pipeline depth, the Phase A/B/C kernels, split-K), the codegen
+(tile sizes, pipeline depth, the input-transpose / matmul / output-transpose kernels, split-K), the codegen
 templates, and the read-mode/fused-store selection heuristics. Optimizations in
 Part 2 refine *how* a contraction is computed; none change *what* `einsum()` returns
 for a supported equation.
@@ -110,15 +110,15 @@ The Python layer is a dynamic JIT compiler and launcher.
 
 `einsum()` runs the whole transpose → matmul → transpose pipeline in a **single
 fused mix-kernel launch** (`einsum_fused_kernel`) where the AIC (Cube) and AIV
-(Vector) cores cooperate. The phases are separated by full cross-core barriers
+(Vector) cores cooperate. The stages are separated by full cross-core barriers
 (`SyncAll<false>()`):
 
 ```
-[Vec ]  Phase A: transpose data0->ws0, data1->ws1
+[Vec ]  input transpose: data0->ws0, data1->ws1
 -- SyncAll<false>() --   (Vec -> Cube)
-[Cube]  Phase B: ws0 @ ws1 -> ws_res
+[Cube]  matmul: ws0 @ ws1 -> ws_res
 -- SyncAll<false>() --   (Cube -> Vec)
-[Vec ]  Phase C: transpose ws_res->res
+[Vec ]  output transpose: ws_res->res
 ```
 
 Vector work is distributed over `block_num*2` sub-block lanes
@@ -129,7 +129,7 @@ implementation. The host fetches the FFTS control address (`rtGetC2cCtrlAddr`,
 forward-declared to avoid a profiling-header dependency; link `-lruntime`) and the
 kernel calls `set_ffts_base_addr` before the barriers.
 
-### Phases A & C — Vector-core transpose
+### Input & output transpose — Vector-core
 
 Each operand (and, in the general case, the final result) is reordered by a
 Vector-core kernel. The dispatch (`transpose_inline`) has these paths:
@@ -202,7 +202,7 @@ element-granular ND DMA tolerates non-32-byte-aligned row strides.
 
 The Cube matmul already flattens *all* batch (`n_inplace`) axes into one batch
 loop, so an einsum with multiple batch axes (batch + heads, …) needs nothing new
-from the contraction — only an N-D-aware Phase A/C. A permutation that maps the
+from the contraction — only an N-D-aware input/output transpose. A permutation that maps the
 operand into the grouped `[batch, free, contract]` layout always has one of two
 shapes, distinguished by the innermost output axis. Both read the config's
 `to_shape` (output extents) and `perm_strides` (each output axis' source stride):
@@ -258,7 +258,7 @@ Lifting it needs a non-contiguous gather (the GM DMA has no strided-inner mode),
 separate mechanism that overlaps the broadcast-op roadmap item — not part of the
 `K!=C` / large-tile scope.
 
-### Phase B — Cube-core tiled matmul
+### Matmul — Cube-core tiled matmul
 
 The contraction is `C[i] = A[i] · B[i]` for each batch `i ∈ [0, I)`, with
 `A[i]` an `L0 × C` matrix and `B[i]` a `C × L1` matrix.
@@ -417,7 +417,7 @@ non-reusing callers.
 
 ## 2.2 In-kernel contraction padding (no host round-trip)
 
-Part 1 §Phase B requires a `K`-wide, zero-padded A and `K`-row, zero-padded B. The
+Part 1's matmul stage requires a `K`-wide, zero-padded A and `K`-row, zero-padded B. The
 naive way to get them is a host-side `malloc`/`memcpy2d`/stream-sync between
 transpose and matmul (this is what the standalone `batched_matmul` host function
 still does — kept as a reference path, exercised by `test_matmul.py`). The fused
@@ -439,29 +439,29 @@ This removes the mid-pipeline `malloc`/`memcpy`/stream-sync — a ~21× speedup 
 the degenerate outer-product case. The fused path covers every supported config
 (`K==C` and `K!=C`, each with any batch count).
 
-## 2.3 Identity-output fast path (skip Phase C)
+## 2.3 Identity-output fast path (skip the output transpose)
 
 When the output permutation is identity (`IsIdentityPerm<tpose_out_conf>` —
 `ij,jk->ik`, `bij,bjk->bik`, `ijk,jkl->il`, … the common case) the requested
 output index order already equals the matmul-natural `[free0, free1]` layout, so
-Phase C is a plain copy. In that case:
+the output transpose is a plain copy. In that case:
 
 - the Cube writes its result **straight to `res`** (`mm_out = OUT_IDENTITY ? res : ws_res`),
-- the **second `SyncAll<false>()` and Phase C are both dropped** (`if constexpr (!OUT_IDENTITY)`),
+- the **second `SyncAll<false>()` and the output transpose are both dropped** (`if constexpr (!OUT_IDENTITY)`),
 - `einsum_setup` **does not allocate `ws_res`** (`wsr_bytes = OUT_IDENTITY ? 0 : …`).
 
 This removes a whole Vec copy pass, one cross-core barrier, and the output-buffer
 allocation for the typical matmul. It is correct because the matmul writes every
 real `M×N` output element (partial tiles still cover the full real output), so the
 `res` buffer is fully written. Only non-identity outputs (e.g. some `ai,ja->ij`
-layouts, or a multi-batch-axis result like `bshd,bthd->bsht`) still run Phase C.
-Phase C writes `res` in the **final** (post-permutation) order, so the runner
+layouts, or a multi-batch-axis result like `bshd,bthd->bsht`) still run the output transpose.
+The output transpose writes `res` in the **final** (post-permutation) order, so the runner
 allocates the output torch tensor with the true output shape (`recipe.out_shape`),
 not the matmul-natural `out_interpret_shape` — the two differ exactly when the
 output permutation is non-identity. Its input-side mirror — skipping the redundant
 *input* copies — is §2.8. Its generalization — landing a *non-identity* permuted
 output straight in `res` from the Cube store (so most attention outputs also skip
-Phase C) — is §2.9.
+the output transpose) — is §2.9.
 
 ## 2.4 L1 Mat-tile double buffering
 
@@ -532,9 +532,9 @@ which adds two overlaps:
   chunk and `TEXTRACT`-ed into `Kd/Kq` L0 sub-tiles, amortizing the big GM→L1
   transfers. `Kq` (L0 compute granularity) and `Kd` (L1 chunk depth) are constexpr
   from `Mt/Nt/K/dtype` (`deep_pick_kq`/`deep_pick_kd`) and both divide `K`, so the
-  chunk and phase loops are clean — awkward or small `K` collapses to `Kd = Kq = K`.
-- **L0 ping-pong**: the `Left`/`Right` tiles double-buffer so the `TEXTRACT` of phase
-  `p+1` (MTE1) overlaps the `TMATMUL` of phase `p` (M); the L1 chunks also
+  chunk and step loops are clean — awkward or small `K` collapses to `Kd = Kq = K`.
+- **L0 ping-pong**: the `Left`/`Right` tiles double-buffer so the `TEXTRACT` of step
+  `p+1` (MTE1) overlaps the `TMATMUL` of step `p` (M); the L1 chunks also
   double-buffer to prefetch the next chunk's GM→L1 load under the current compute.
 
 Each tile is self-contained (inits its event flags, drains them before the store).
@@ -546,7 +546,7 @@ and then **removed**. Measured cleanly it was a no-op on square grids — they a
 HBM-bound on redundant operand streaming, which a schedule reorder cannot fix — and a
 regression on non-square grids. The schedule is a plain contiguous-chunk distribution.)
 
-## 2.8 Identity-input fast path (skip Phase A)
+## 2.8 Identity-input fast path (skip the input transpose)
 
 The input-side mirror of §2.3. When an input's transpose permutation is the identity
 **and** the contraction needs no fractal padding (`K==C`), its canonical workspace
@@ -555,7 +555,7 @@ overhead — and on plain matmuls that copy *dominates* the fused kernel (the GM
 copy of both operands cost ~14× the matmul on a 2048² case; it was the real gap, not
 the matmul). `EinsumSkip<CONFIG_T>` (static `constexpr inp0`/`inp1`) gates it:
 
-- the kernel **skips that input's Phase A transpose** (`if constexpr (!SKIP0) …`) and
+- the kernel **skips that input's transpose** (`if constexpr (!SKIP0) …`) and
   the matmul reads `data0`/`data1` **directly** (`mmA = SKIP0 ? data0 : ws0`);
 - `einsum_setup`/`einsum_exec` drop the skipped buffer from the workspace layout (a
   token byte is allocated if nothing remains — e.g. the dot product — so the runner
@@ -572,13 +572,13 @@ This skip is gated on the *identity* perm. The common attention / GDN contractio
 before `i`), a non-identity perm that does not qualify here — but since the contraction
 axis stays innermost+contiguous, no element actually moves, so they are fed to the matmul
 directly via strided GM→L1 addressing by the **NT strided-input path (§2.11)**, the
-input-side mirror of §2.9 and the largest GDN lever (Phase A was ~57 % of those stages).
+input-side mirror of §2.9 and the largest GDN lever (the input transpose was ~57 % of those stages).
 
-## 2.9 Fused output permutation (skip Phase C on non-identity outputs)
+## 2.9 Fused output permutation (skip the output transpose on non-identity outputs)
 
 Generalizes §2.3 from "perm is identity" to "perm keeps the matmul's `free1` axis
-innermost." On a non-identity-output attention contraction the phase profiler
-(Plan 0) found the Cube matmul is only **3–10 %** of the kernel and **Phase C — the
+innermost." On a non-identity-output attention contraction the stage profiler
+(Plan 0) found the Cube matmul is only **3–10 %** of the kernel and **the output transpose — the
 output transpose — alone is 76–85 %** (the `B·S·H·T` score matrix is large while the
 `D` inputs are tiny). So instead of writing the matmul-natural `[i, free0, free1]`
 block to `ws_res` and transposing it into `res`, the Cube's fixpipe store lands each
@@ -598,18 +598,18 @@ block to `ws_res` and transposing it into `res`, the Cube's fixpipe store lands 
   flat batch index `i` is decoded row-major over the inplace axes into a res base
   `Σ idx_k·out_batch_strides[k]`. `FUSE_OUT` defaults `false`, so the standalone
   `batched_matmul` and the split-K tile are byte-for-byte unchanged.
-- **Drop** Phase C, the second `SyncAll`, and the `ws_res` allocation — `OUT_DIRECT
+- **Drop** the output transpose, the second `SyncAll`, and the `ws_res` allocation — `OUT_DIRECT
   = OUT_IDENTITY || FUSE_OUT` replaces `OUT_IDENTITY` at the matmul target, the
-  `if constexpr (!OUT_DIRECT)` Phase-C guard, and `einsum_setup`'s `wsr_bytes`.
+  `if constexpr (!OUT_DIRECT)` output-transpose guard, and `einsum_setup`'s `wsr_bytes`.
 
 Correct because the matmul writes every real output element exactly once (each
 `(i, free0, free1)` belongs to one tile; partial tiles still cover the full real
 output), so `res` is fully written with no zero-init. **Scope / fallback:** when
 `free1` is *not* innermost (non-unit col stride) or a free dim spans multiple axes,
-the config stays non-fusible and keeps Phase C — the strided-col fixpipe store is
+the config stays non-fusible and keeps the output transpose — the strided-col fixpipe store is
 unverified. **Split-K interaction:** `SPLITK_ELIGIBLE` still requires `OUT_IDENTITY`
 (it atomic-adds into `res`), so `FUSE_OUT` and split-K are mutually exclusive; the
-plain deep-pipelined schedule runs the fused store. Measured (A/B vs forced Phase C):
+plain deep-pipelined schedule runs the fused store. Measured (A/B vs forced output transpose):
 `bshd,bthd->bsht` S=512 **3.6–3.9×**, `bsht,bthd->bshd` S=512 **1.18×**, GDN per-chunk
 contractions **1.1–1.4×** — all bit-exact, no regression.
 
@@ -629,7 +629,7 @@ schedule pipelines *across* tiles:
   that exactly fill the 128 KB L0C) — tile `t−1`'s fixpipe store drains under the
   compute of tile `t`; the store is issued non-blocking and waited only at `t+2`
   reuse / loop-exit drain. Flags are drained once at exit, not per tile. The L1→L0
-  `TEXTRACT` phase machinery is reused from `matmul_one_tile_deep` verbatim, and
+  `TEXTRACT` step machinery is reused from `matmul_one_tile_deep` verbatim, and
   `FUSE_OUT` (§2.9) is handled inside the loop, so the fused-output store lands here too.
 
 **Gate** (`MatmulPipeline<data_T,CONFIG_T>::PIPELINE_TILES`): `nKd == 1 &&
@@ -653,9 +653,9 @@ fp32 B=512 **1.94×** (79.5→40.9 µs), fp16 B=512 **1.51×** (39.5→26.2 µs)
 peaks in a mid band — enough tiles/core for steady state, not yet bandwidth-bound
 (B=2048 ≈ 1.0×). In the GDN stages the matmul is glue-diluted and the batch is below
 the steady-state band, so end-to-end is **neutral-to-7 %** (no regression); the
-larger GDN win is the input-side Phase-A elimination (§2.11).
+larger GDN win is the input-side elimination of the input transpose (§2.11).
 
-## 2.11 NT strided-input matmul (skip Phase A on the GDN contractions)
+## 2.11 NT strided-input matmul (skip the input transpose on the GDN contractions)
 
 The input-side mirror of §2.9, and the generalization of §2.8 from the *identity-perm*
 gate to **"contraction axis innermost + contiguous on both inputs."** The GDN `kkt`
@@ -666,20 +666,20 @@ contraction (`bihd,bjhd->bihj`, also `chunk_o`'s `qk`) reorders only batch/free 
 input1 — are handled by the NN-strided read in §2.12.)
 Yet they fail §2.8's identity gate, and the deeper reason is that the matmul implemented
 **only the NN layout** (`ws0=[M,K]`, `ws1=[K,N]`): input1 `bjhd` is stored `[j,d]=[N,K]`,
-so feeding the NN Cube *required* the `[j,d]→[d,j]` transpose that Phase A materializes
-(a GM round-trip + a dispatch). The phase profiler (`benchmarks/profile_phaseA.py`) found
-Phase A is **~57 %** of each stage; with it on pto was **1.7–1.8× slower** than torch,
+so feeding the NN Cube *required* the `[j,d]→[d,j]` transpose that the input transpose materializes
+(a GM round-trip + a dispatch). The stage profiler (`benchmarks/profile_stage_overlap.py`) found
+the input transpose is **~57 %** of each stage; with it on pto was **1.7–1.8× slower** than torch,
 with it off **0.72–0.78×** (the matmul + fused store were already ahead). `torch.einsum`
 dispatches one strided **NT** bmm (both operands `K`-innermost) reading the raw layout — so
 the fix is to add that NT read.
 
-- **Read both operands straight from the raw tensors, no Phase A.** Input0 is a
+- **Read both operands straight from the raw tensors, no input transpose.** Input0 is a
   row-strided **ND** tile (free0 row stride `in0_row_stride`, contraction contiguous);
   input1 is read **transposed via `Layout::DN`** (contraction contiguous == `K`
   innermost, free1 col stride `in1_col_stride`, `SLayout::ColMajor` Mat tile) — the
   flash-attention `Q@Kᵀ` pattern. The **Cube** ND→NZ DMA supports the DN transposed read
   (this is *not* the Vector TTRANS path that lacks a strided-inner mode). Verified first
-  as a standalone kernel (`scratchpad/nt_proto.cpp`), incl. the multi-phase K-sub-extract
+  as a standalone kernel (`scratchpad/nt_proto.cpp`), incl. the multi-step K-sub-extract
   from a DN/ColMajor Mat tile (`nt_proto2.cpp`).
 - **Gate** (`NtInput<CONFIG_T>`, a `static constexpr` struct): host-side `parse_recipe`
   sets `in_nt` when the single contraction axis is innermost on both inputs, `free0`/`free1`
@@ -693,12 +693,12 @@ the fix is to add that NT read.
   row stride, the B `K`/`N` strides + `Layout::DN` + Mat-tile `SLayout`, and the
   `aBase`/`bBase` batch decode switch via `if constexpr`. **Default false → the NN path
   is byte-for-byte unchanged.** In the fused kernel `RD0/RD1 = SKIP* || NT_IN` are the
-  read-direct flags (skip Phase A, read the raw tensor) and `einsum_setup`/`exec` drop
+  read-direct flags (skip the input transpose, read the raw tensor) and `einsum_setup`/`exec` drop
   both workspace buffers. Composes with §2.9 (kkt reads NT **and** stores fused) and routes
   through §2.10's cross-tile pipeline (kkt is `nKd==1`, 32+ tiles).
 
 **Perf** (production einsum, kkt `bihd,bjhd->bihj`, fp32, NT-on vs NT-off vs torch):
-NT-on is **3.4–3.8× faster than the prior Phase-A path** and **2.0–2.2× faster than
+NT-on is **3.4–3.8× faster than the prior input-transpose path** and **2.0–2.2× faster than
 torch** (16×16 54 vs 189 vs 109 µs; 64×16 366 vs 1401 vs 807 µs; 16×48 302 vs 1028 vs
 621 µs) — even with the fused-kernel barrier the production path matches the unpipelined
 prototype's 55 µs. **Bit-exact** (fp32 rel=0, fp16 in tol); `test_einsum` adds NT
@@ -708,14 +708,14 @@ overhead is a graph-capture target (dispatch-elim, ~2.4× at launch-bound small-
 
 ---
 
-## 2.12 NN-strided direct input (skip Phase A on `wy_fast` / `chunk_o`)
+## 2.12 NN-strided direct input (skip the input transpose on `wy_fast` / `chunk_o`)
 
 The second read mode of the §2.11 direct-input machinery. NT (§2.11) needs the
 contraction innermost on **both** inputs; the GDN `wy_fast`/`chunk_o-intra`
 (`bihj,bjhd->bihd`, contract `j`) and `chunk_o-inter` (`bvhd,bhde->bvhe`, contract `d`)
 have the contraction innermost on **input0 only**. There is no transpose to do — input1
 `bjhd` is *already* the `[K,N]=[j,d]` matrix the NN Cube wants (`N=d` innermost), it just
-has `K=j` **strided** by `H·Dᵥ` because the head axis sits between `j` and `d`. So Phase A
+has `K=j` **strided** by `H·Dᵥ` because the head axis sits between `j` and `d`. So the input transpose
 here was a pure strided **copy** (not a transpose), and the fix is to let the Cube read
 input1 directly with that strided `K` row.
 
@@ -741,7 +741,7 @@ input1 directly with that strided `K` row.
   §2.10's cross-tile pipeline.
 
 **Perf** (production einsum, `wy_fast` `bihj,bjhd->bihd`, fp32, on vs off vs torch):
-**3.5–4.9× faster than the prior Phase-A path** and **1.5–2.2× faster than torch**
+**3.5–4.9× faster than the prior input-transpose path** and **1.5–2.2× faster than torch**
 (16×16 78 vs 276 vs 116 µs; 64×16 364 vs 1772 vs 795 µs; 16×48 302 vs 1296 vs 606 µs).
 **Bit-exact** (fp32 rel=0, fp16 in tol); `test_einsum` adds NN-strided correctness cases
 + `test_nn_strided_input_deterministic` (`in_nt==2`, 8× `torch.equal`); full suite **175
@@ -778,7 +778,7 @@ read it via **`Layout::DN`**, making the contiguous free axis `d` the inner read
   regression suite caught — the degenerate `i,i->` / `ij,j->i` shapes have empty free lists).
 
 **Perf** (production einsum, `chunk_h` `bvhd,bvhe->bhde`, fp32, on vs off vs torch):
-**3.2–3.8× faster than the prior Phase-A path** and **1.9–2.2× faster than torch**
+**3.2–3.8× faster than the prior input-transpose path** and **1.9–2.2× faster than torch**
 (16×16 58 vs 191 vs 111 µs; 64×16 363 vs 1365 vs 792 µs; 16×48 308 vs 988 vs 609 µs).
 **Bit-exact** (fp32 rel=0, fp16 in tol); `test_einsum` adds TN correctness cases +
 `test_tn_strided_input_deterministic` (`in_nt==3`, 8× `torch.equal`); full suite **183
@@ -815,11 +815,11 @@ stale `.so` is reused and the change appears to have no effect.
   (it previously dropped the axis and miscomputed silently). **Option A (in-pipeline
   Vector reduction):** detect the solo axes in `parse_recipe`, reorder them outermost
   on the owning operand, and add a Vector reduce-sum stage that collapses them into a
-  workspace before Phase A — mirroring the elementwise/broadcast kernels (new codegen,
+  workspace before the input transpose — mirroring the elementwise/broadcast kernels (new codegen,
   an FFTS barrier, workspace sizing, dispatch plumbing). The reduced operand then
   feeds the existing transpose→matmul→transpose pipeline unchanged. Keeps the op fused
   and on-device.
 - Fused output permutation follow-on (§2.9 landed the common case): the **strided-col**
-  output (`free1` *not* innermost) still runs Phase C — the strided-col fixpipe store is
+  output (`free1` *not* innermost) still runs the output transpose — the strided-col fixpipe store is
   unverified — and split-K (§2.6) could be extended to atomic-add into the permuted
   window (it stays gated on `OUT_IDENTITY` for now).
