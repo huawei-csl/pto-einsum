@@ -116,6 +116,12 @@ from pto_einsum import einsum, EinsumBuilder
     ("ij, jk -> ik", (250, 128), (128, 256)),   # partial M
     ("ij, jk -> ik", (256, 128), (128, 250)),   # partial N
     ("ij, jk -> ik", (250, 128), (128, 250)),   # both
+    # Unaligned-16 free dims with total_tiles >= MIN_TILES (32) and nKd == 1:
+    # !A_PADDED && !B_PADDED holds, yet L0 != M or L1 != N, so MatmulPipeline must
+    # stay off the cross-tile loop (which stores full Mt x Nt without boundary clamps).
+    ("bij, bjk -> bik", (32, 20, 16), (32, 16, 20)),  # batched 20x20 (32 tiles)
+    ("ij, jk -> ik", (1020, 64), (64, 512)),          # multi-tile 1020x512 (32 tiles)
+    ("ij, jk -> ik", (512, 64), (64, 1020)),          # multi-tile 512x1020 (32 tiles)
 
     # --- partial *tile grid*: padded free dim not a multiple of the 128 tile ---
     # A boundary tile would leave fully-empty trailing fractal blocks, so the operand

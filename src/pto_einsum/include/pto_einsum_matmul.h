@@ -305,9 +305,10 @@ AICORE inline constexpr unsigned deep_pick_kd(unsigned Mt, unsigned Nt, unsigned
 // latency-bound, not bandwidth-bound). matmul_tile_loop_pipelined recovers this by
 // overlapping ACROSS the tile boundary instead. This gates that path on:
 //   * single-chunk tiles (nKd==1) — the only regime with no within-tile pipeline;
-//   * all tiles full (!A_PADDED && !B_PADDED) — so the valid extents are
-//     loop-invariant and can be set once (partial-tile nKd==1 keeps the per-tile
-//     deep path; it is uncommon and not the batched-tiny target);
+//   * all tiles full (!A_PADDED && !B_PADDED) and real free dims 16-aligned
+//     (L0 == M && L1 == N) — so every tile's real valid extent equals Mt x Nt
+//     and is loop-invariant (unaligned boundary tiles keep the per-tile deep path
+//     with per-tile validM/validN clamps);
 //   * the two ping-pong accumulators fit L0C (128 KB);
 //   * enough tiles to amortize the prologue/epilogue.
 template <typename data_T, typename CONFIG_T>
@@ -325,6 +326,7 @@ struct MatmulPipeline {
     // broke an invariant would be a loud compile error there, never a silent miscompute.
     static constexpr bool PIPELINE_TILES =
         (nKd == 1u) && !G::A_PADDED && !G::B_PADDED &&
+        (G::L0 == G::M) && (G::L1 == G::N) &&
         (2u * G::Mt * G::Nt * sizeof(float) <= 128u * 1024u) &&
         (G::total_tiles >= MIN_TILES);
 };
@@ -362,6 +364,16 @@ static_assert(!MatmulPipeline<float, Cfg<128, 128, 512, 2048, 128>>::PIPELINE_TI
 // Partial tile (free dim not a whole-tile multiple) -> per-tile path keeps the clamps.
 static_assert(!MatmulPipeline<float, Cfg<200, 128, 128, 64, 128>>::PIPELINE_TILES,
               "gate regression: partial-tile (A_PADDED) must NOT pipeline");
+// Unaligned-16 free dims (L0 != M or L1 != N even when !A_PADDED && !B_PADDED) ->
+// must NOT pipeline, or matmul_tile_loop_pipelined would load/store full Mt x Nt OOB.
+static_assert(!MatmulPipeline<float, Cfg<20, 20, 16, 32, 128>>::PIPELINE_TILES,
+              "gate regression: batched unaligned-16 free dims (20x20) must NOT pipeline");
+static_assert(!MatmulPipeline<half, Cfg<20, 20, 16, 32, 128>>::PIPELINE_TILES,
+              "gate regression: fp16 batched unaligned-16 free dims (20x20) must NOT pipeline");
+static_assert(!MatmulPipeline<float, Cfg<1020, 512, 64, 1, 128>>::PIPELINE_TILES,
+              "gate regression: unaligned-16 M (1020x512, !A_PADDED) must NOT pipeline");
+static_assert(!MatmulPipeline<half, Cfg<512, 1020, 64, 1, 128>>::PIPELINE_TILES,
+              "gate regression: unaligned-16 N (512x1020, !B_PADDED) must NOT pipeline");
 } // namespace gate_selftest
 
 // One output tile, deep-pipelined — the compute schedule from the pto-kernels
@@ -647,8 +659,8 @@ AICORE inline void matmul_one_tile_deep(__gm__ const data_T* ws0, __gm__ const d
 // fixpipe store (FIX) drain under tile t's compute (M). L1 A/B operands ping-pong
 // across two buffers (a_l1/b_l1[2]) and the L0C accumulator ping-pongs across two
 // (c_l0[2], the two that fit L0C); flags are drained once at loop exit instead of
-// per tile. All tiles are full (PIPELINE_TILES requires !A_PADDED && !B_PADDED), so
-// validM==Mt / validN==Nt are loop-invariant and the valid extents are set once.
+// per tile. All tiles are full and exact (PIPELINE_TILES requires !A_PADDED && !B_PADDED
+// && L0 == M && L1 == N), so validM==Mt / validN==Nt are loop-invariant and set once.
 //
 // Event namespaces (each (producer,consumer) pipe pair is an independent ID space),
 // keyed by L1-buffer parity q (A->ID0/ID1, B->ID2/ID3) and accumulator parity:
@@ -681,6 +693,8 @@ AICORE inline void matmul_tile_loop_pipelined(__gm__ const data_T* ws0, __gm__ c
         constexpr unsigned Kd  = P::Kd;     // == K (nKd==1)
         constexpr unsigned nP  = Kd / Kq;   // L0 compute steps per tile
         static_assert(P::nKd == 1u, "pipelined tile loop requires single-chunk (nKd==1) tiles");
+        static_assert(!G::A_PADDED && !G::B_PADDED && G::L0 == G::M && G::L1 == G::N,
+                      "pipelined tile loop requires full, 16-aligned free dims");
 
         if (start >= end) return;
 
