@@ -119,6 +119,50 @@ AICORE inline void batched_pad_copy_inline(__gm__ const data_T* src, __gm__ data
     }
 }
 
+// Shared TTRANS UB-sizing geometry (matches pto-isa TTrans.hpp):
+//   - SrcTile is [SR, srcTW] where srcTW = align_up(SC, 32/sizeof(data_T))
+//   - DstTile is [SC, dstTW] where dstTW = align_up(SR, 16)
+//   - TmpTile is [srcTW, tmpTW] (tmpTW = dstTW): vnchwconv writes numSubTileX*blk
+//     (= srcTW) full tmpTW-wide rows into tmpPtr, NOT SC rows.
+// Whole-tile TTRANS also requires SR <= 4080 (vnchwconv uint8_t repeat = SR/16 <= 255
+// and TLOAD Rows < 4096) and SC < 4096 (TSTORE DstTile Rows < 4096).
+template <typename data_T, unsigned SR, unsigned SC>
+struct TTransTileGeom {
+    static constexpr unsigned blk = 32u / sizeof(data_T);
+    static constexpr unsigned srcTW = align_up(SC, blk);
+    static constexpr unsigned dstTW = align_up(SR, 16u);
+    static constexpr unsigned tmpTW = dstTW;
+    static constexpr size_t srcBytes = size_t(SR) * srcTW * sizeof(data_T);
+    static constexpr size_t dstBytes = size_t(SC) * dstTW * sizeof(data_T);
+    static constexpr size_t tmpBytes = size_t(srcTW) * tmpTW * sizeof(data_T);
+    static constexpr size_t totalBytes = srcBytes + dstBytes + tmpBytes;
+    // Leave headroom under the 192 KB UB; whole-tensor TTRANS needs all 3 tiles.
+    static constexpr size_t UB_BUDGET = 184u * 1024u;
+    static constexpr bool fits = (totalBytes <= UB_BUDGET) && (SR <= 4080u) && (srcTW < 4096u);
+};
+
+// Compile-time guard for TTRANS UB-overflow and row/repeat limits (zero runtime cost).
+namespace ttrans_ub_selftest {
+static_assert(!TTransTileGeom<float, 3072, 1>::fits,
+              "UB regression: fp32 (3072,1) TmpTile has 8 rows -> >192KB UB, must block");
+static_assert(!TTransTileGeom<float, 3584, 1>::fits,
+              "UB regression: fp32 (3584,1) TmpTile has 8 rows -> >192KB UB, must block");
+static_assert(!TTransTileGeom<half, 3072, 1>::fits,
+              "UB regression: fp16 (3072,1) TmpTile has 16 rows -> >192KB UB, must block");
+static_assert(!TTransTileGeom<half, 3584, 1>::fits,
+              "UB regression: fp16 (3584,1) TmpTile has 16 rows -> >192KB UB, must block");
+static_assert(!TTransTileGeom<float, 4096, 1>::fits && !TTransTileGeom<half, 4096, 1>::fits,
+              "row-limit regression: SR >= 4096 hits TLOAD static_assert / uint8_t repeat overflow");
+static_assert(!TTransTileGeom<float, 1, 4096>::fits && !TTransTileGeom<half, 1, 4096>::fits,
+              "col-limit regression: SC >= 4096 hits DstTile Rows >= 4096");
+static_assert(!TTransTileGeom<half, 4081, 1>::fits,
+              "repeat-limit regression: SR > 4080 must block");
+static_assert(TTransTileGeom<float, 32, 64>::fits && TTransTileGeom<half, 32, 64>::fits,
+              "small tiles must stay on whole-tensor fits-UB path");
+static_assert(TTransTileGeom<float, 2048, 1>::fits,
+              "fp32 (2048,1) = 136KB <= 184KB still fits UB");
+} // namespace ttrans_ub_selftest
+
 // 2D transpose using the TTRANS hardware tile op (vnchwconv). TTRANS transposes
 // a RowMajor src UB tile into a dst UB tile via a scratch tmp tile; it is general
 // over the valid extents (any validRow x validCol) for our b32/b16 dtypes. The
@@ -141,24 +185,10 @@ AICORE inline void transpose_2d_inline(__gm__ const data_T* src, __gm__ data_T* 
     // pre-zeroed by the caller). DST_PAD == 0 means "no padding" (standalone path).
     constexpr unsigned dpad = (DST_PAD > srcRows) ? DST_PAD : srcRows;
 
-    // X sub-tile width for vnchwconv: 8 elems (fp32) / 16 elems (fp16).
-    constexpr unsigned blk = 32u / sizeof(data_T);
+    using TG = TTransTileGeom<data_T, srcRows, srcCols>;
+    constexpr unsigned blk = TG::blk;
 
-    // Padded tile widths (= RowStride). srcTW is a multiple of blk so the src
-    // RowStride satisfies the HW path; dstTW/tmpTW are multiples of 16 (which is
-    // also 32-byte aligned for both fp32 and fp16) so the dst/tmp strides do too.
-    constexpr unsigned srcTW = align_up(srcCols, blk);
-    constexpr unsigned dstTW = align_up(srcRows, 16u);
-    constexpr unsigned tmpTW = dstTW;
-
-    constexpr unsigned srcBytes = srcRows * srcTW * sizeof(data_T);  // src tile (srcRows x srcTW)
-    constexpr unsigned dstBytes = srcCols * dstTW * sizeof(data_T);  // dst tile (srcCols x dstTW)
-    constexpr unsigned tmpBytes = srcCols * tmpTW * sizeof(data_T);  // tmp tile (srcCols x tmpTW)
-
-    // Leave headroom under the 192 KB UB; whole-tensor TTRANS needs all 3 tiles.
-    constexpr unsigned UB_BUDGET = 184u * 1024u;
-
-    if constexpr (srcBytes + dstBytes + tmpBytes <= UB_BUDGET) {
+    if constexpr (TG::fits) {
         // Whole tensor fits in UB: one TTRANS over the full srcRows x srcCols.
         // Both GM transfers are a single (possibly strided) 2D move, so arbitrary
         // (even unaligned) dims work here. One tile == one unit of work, so only
@@ -173,16 +203,16 @@ AICORE inline void transpose_2d_inline(__gm__ const data_T* src, __gm__ data_T* 
         using SrcGlobal = GlobalTensor<data_T, SrcShape, SrcStride>;
         using DstGlobal = GlobalTensor<data_T, DstShape, DstStride>;
 
-        using SrcTile = Tile<TileType::Vec, data_T, srcRows, srcTW, BLayout::RowMajor, -1, -1>;
-        using DstTile = Tile<TileType::Vec, data_T, srcCols, dstTW, BLayout::RowMajor, -1, -1>;
-        using TmpTile = Tile<TileType::Vec, data_T, srcCols, tmpTW, BLayout::RowMajor, -1, -1>;
+        using SrcTile = Tile<TileType::Vec, data_T, srcRows, TG::srcTW, BLayout::RowMajor, -1, -1>;
+        using DstTile = Tile<TileType::Vec, data_T, srcCols, TG::dstTW, BLayout::RowMajor, -1, -1>;
+        using TmpTile = Tile<TileType::Vec, data_T, TG::srcTW, TG::tmpTW, BLayout::RowMajor, -1, -1>;
 
         SrcTile srcTile(srcRows, srcCols);
         DstTile dstTile(srcCols, srcRows);
-        TmpTile tmpTile(srcCols, tmpTW);
+        TmpTile tmpTile(TG::srcTW, TG::tmpTW);
         TASSIGN(srcTile, 0);
-        TASSIGN(dstTile, srcBytes);
-        TASSIGN(tmpTile, srcBytes + dstBytes);
+        TASSIGN(dstTile, TG::srcBytes);
+        TASSIGN(tmpTile, TG::srcBytes + TG::dstBytes);
 
         SrcGlobal srcGlobal(const_cast<__gm__ data_T*>(src));
         DstGlobal dstGlobal(dst);
@@ -392,16 +422,12 @@ AICORE inline void transpose_nd_copy_inline(__gm__ const data_T* src, __gm__ dat
 // the lane assignment (no block gating), so it runs the whole block on this lane.
 template <typename data_T, unsigned SR, unsigned SC, unsigned SRC_RS, unsigned DST_RS>
 AICORE inline void ttrans_block_inline(__gm__ const data_T* src, __gm__ data_T* dst) {
-    constexpr unsigned blk = 32u / sizeof(data_T);
-    constexpr unsigned srcTW = align_up(SC, blk);
-    constexpr unsigned dstTW = align_up(SR, 16u);
-    constexpr unsigned tmpTW = dstTW;
-    constexpr unsigned srcBytes = SR * srcTW * sizeof(data_T);
-    constexpr unsigned dstBytes = SC * dstTW * sizeof(data_T);
-    constexpr unsigned tmpBytes = SC * tmpTW * sizeof(data_T);
-    static_assert(srcBytes + dstBytes + tmpBytes <= 184u * 1024u,
+    using TG = TTransTileGeom<data_T, SR, SC>;
+    static_assert(TG::totalBytes <= TG::UB_BUDGET,
                   "ND inner transpose block must fit in UB (this is the small per-batch "
                   "tile path; larger tiles take the blocked sub-tile path instead)");
+    static_assert(SR <= 4080u && TG::srcTW < 4096u,
+                  "ND inner transpose block exceeds TLOAD/TTRANS row or repeat limits");
 
     using SrcShape = pto::Shape<1, 1, 1, SR, SC>;
     using SrcStride = pto::Stride<1, 1, 1, SRC_RS, 1>;
@@ -410,16 +436,16 @@ AICORE inline void ttrans_block_inline(__gm__ const data_T* src, __gm__ data_T* 
     using SrcGlobal = GlobalTensor<data_T, SrcShape, SrcStride>;
     using DstGlobal = GlobalTensor<data_T, DstShape, DstStride>;
 
-    using SrcTile = Tile<TileType::Vec, data_T, SR, srcTW, BLayout::RowMajor, -1, -1>;
-    using DstTile = Tile<TileType::Vec, data_T, SC, dstTW, BLayout::RowMajor, -1, -1>;
-    using TmpTile = Tile<TileType::Vec, data_T, SC, tmpTW, BLayout::RowMajor, -1, -1>;
+    using SrcTile = Tile<TileType::Vec, data_T, SR, TG::srcTW, BLayout::RowMajor, -1, -1>;
+    using DstTile = Tile<TileType::Vec, data_T, SC, TG::dstTW, BLayout::RowMajor, -1, -1>;
+    using TmpTile = Tile<TileType::Vec, data_T, TG::srcTW, TG::tmpTW, BLayout::RowMajor, -1, -1>;
 
     SrcTile srcTile(SR, SC);
     DstTile dstTile(SC, SR);
-    TmpTile tmpTile(SC, tmpTW);
+    TmpTile tmpTile(TG::srcTW, TG::tmpTW);
     TASSIGN(srcTile, 0);
-    TASSIGN(dstTile, srcBytes);
-    TASSIGN(tmpTile, srcBytes + dstBytes);
+    TASSIGN(dstTile, TG::srcBytes);
+    TASSIGN(tmpTile, TG::srcBytes + TG::dstBytes);
 
     SrcGlobal srcGlobal(const_cast<__gm__ data_T*>(src));
     DstGlobal dstGlobal(dst);
@@ -455,9 +481,10 @@ AICORE inline void ttrans_block_dyn_inline(__gm__ const data_T* src, __gm__ data
     constexpr unsigned blk = 32u / sizeof(data_T);
     constexpr unsigned subSrcTW = align_up(BC, blk);   // src sub-tile width (RowStride)
     constexpr unsigned subDstTW = align_up(BR, 16u);   // dst/tmp sub-tile width (RowStride)
-    constexpr unsigned subSrcBytes = BR * subSrcTW * sizeof(data_T);
-    constexpr unsigned subDstBytes = BC * subDstTW * sizeof(data_T);
-    static_assert(subSrcBytes + 2u * subDstBytes <= 184u * 1024u,
+    constexpr size_t subSrcBytes = size_t(BR) * subSrcTW * sizeof(data_T);
+    constexpr size_t subDstBytes = size_t(BC) * subDstTW * sizeof(data_T);
+    constexpr size_t subTmpBytes = size_t(subSrcTW) * subDstTW * sizeof(data_T);
+    static_assert(subSrcBytes + subDstBytes + subTmpBytes <= 184u * 1024u,
                   "ND blocked transpose sub-tile must fit in UB");
 
     using SrcShape = pto::Shape<1, 1, 1, -1, -1>;
@@ -469,11 +496,11 @@ AICORE inline void ttrans_block_dyn_inline(__gm__ const data_T* src, __gm__ data
 
     using SrcTile = Tile<TileType::Vec, data_T, BR, subSrcTW, BLayout::RowMajor, -1, -1>;
     using DstTile = Tile<TileType::Vec, data_T, BC, subDstTW, BLayout::RowMajor, -1, -1>;
-    using TmpTile = Tile<TileType::Vec, data_T, BC, subDstTW, BLayout::RowMajor, -1, -1>;
+    using TmpTile = Tile<TileType::Vec, data_T, subSrcTW, subDstTW, BLayout::RowMajor, -1, -1>;
 
     SrcTile srcTile(BR, BC);
     DstTile dstTile(BC, BR);
-    TmpTile tmpTile(BC, subDstTW);
+    TmpTile tmpTile(subSrcTW, subDstTW);
     TASSIGN(srcTile, 0);
     TASSIGN(dstTile, subSrcBytes);
     TASSIGN(tmpTile, subSrcBytes + subDstBytes);
@@ -542,11 +569,9 @@ AICORE inline void transpose_nd_batched_2d_inline(__gm__ const data_T* src, __gm
     constexpr unsigned dblock = DST_BLOCK ? DST_BLOCK : A * dstRS;  // per-batch dst block
     constexpr unsigned nbatch = CONFIG_T::N / block;
 
-    // Does a whole per-batch [Bb, A] block (src + dst + tmp UB tiles) fit UB?
-    constexpr unsigned blk = 32u / sizeof(data_T);
-    constexpr unsigned blockBytes =
-        (Bb * align_up(A, blk) + 2u * A * align_up(Bb, 16u)) * sizeof(data_T);
-    constexpr bool FITS = blockBytes <= 184u * 1024u;
+    // Does a whole per-batch [Bb, A] block (src + dst + align_up(A,blk)-row tmp UB
+    // tiles) fit UB and satisfy TLOAD/TTRANS row/repeat bounds (Bb<=4080, A<4096)?
+    constexpr bool FITS = TTransTileGeom<data_T, Bb, A>::fits;
 
     if constexpr (FITS) {
         unsigned chunk = (nbatch + nlanes - 1) / nlanes;

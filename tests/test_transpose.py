@@ -158,6 +158,19 @@ TRANSPOSE_CASES = [
     ((250, 130), (1, 0), torch.float16),
     ((255, 255), (1, 0), torch.float16),
     ((257, 257), (1, 0), torch.float16),
+    # 3d. Tall/skinny 2D and batched-2D transposes where TmpTile's real row count
+    #     align_up(srcCols, blk) pushes UB past 192 KB or srcRows/srcCols hit the
+    #     TLOAD Rows < 4096 / vnchwconv uint8_t repeat (<=255) bounds -> must block.
+    ((3072, 1), (1, 0), torch.float32),
+    ((3584, 1), (1, 0), torch.float32),
+    ((3072, 1), (1, 0), torch.float16),
+    ((3584, 1), (1, 0), torch.float16),
+    ((4096, 1), (1, 0), torch.float32),
+    ((1, 4096), (1, 0), torch.float32),
+    ((4096, 1), (1, 0), torch.float16),
+    ((2, 3072, 1), (0, 2, 1), torch.float32),
+    ((2, 3584, 1), (0, 2, 1), torch.float16),
+    ((2, 4096, 1), (0, 2, 1), torch.float32),
 ]
 
 
