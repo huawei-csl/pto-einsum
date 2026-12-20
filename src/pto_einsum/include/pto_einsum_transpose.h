@@ -119,6 +119,98 @@ AICORE inline void batched_pad_copy_inline(__gm__ const data_T* src, __gm__ data
     }
 }
 
+// Pure constexpr slot-padding geometry shared by transpose_inline and its 2D/N-D
+// helpers (and pinned by transpose_pad_selftest below). When PAD is active, every
+// PAD_INNER contiguous elements of the logical transposed output land at the front
+// of a PAD_STRIDE-wide slot in dst:
+//   dst_offset(idx) = (idx / PAD_INNER) * PAD_STRIDE + (idx % PAD_INNER).
+// This unifies single-axis and multi-axis C/L1 padding (input0 K!=C, input1 B_PADDED,
+// and batched input1 K!=C where PAD_INNER=C*L1, PAD_STRIDE=K*L1) as well as zero-
+// contraction C=1, K=16 transposes where PAD_INNER < to_shape[dims-1].
+template <typename CONFIG_T, unsigned PAD_INNER, unsigned PAD_STRIDE>
+struct TransposePadGeom {
+    static constexpr unsigned dims = CONFIG_T::dims;
+    static constexpr unsigned inner = CONFIG_T::to_shape[dims - 1];
+    static constexpr bool pad = (PAD_INNER > 0u) && (PAD_STRIDE > PAD_INNER);
+    static constexpr bool elem_pad = pad && (PAD_INNER < inner);
+
+    // 2D non-identity (to_shape = [srcCols, srcRows], inner = srcRows):
+    static constexpr unsigned dpad_2d =
+        (pad && !elem_pad && PAD_INNER == inner) ? PAD_STRIDE : inner;
+
+    // N-D innermost-preserved copy (runs of `inner` elements):
+    static constexpr unsigned runs_per_slot =
+        (pad && !elem_pad && PAD_INNER % inner == 0u) ? (PAD_INNER / inner) : 1u;
+    static constexpr unsigned copy_slot_stride = (pad && !elem_pad) ? PAD_STRIDE : inner;
+
+    // N-D batched 2D transpose (trailing [A, Bb] blocks; dims >= 2):
+    static constexpr unsigned A = (dims >= 2u) ? CONFIG_T::to_shape[dims - 2] : 1u;
+    static constexpr unsigned Bb = inner;
+    static constexpr unsigned block = A * Bb;
+    static constexpr bool batched_pad_row = pad && !elem_pad && (PAD_INNER == Bb);
+    static constexpr bool batched_pad_block =
+        pad && !elem_pad && !batched_pad_row && (PAD_INNER % block == 0u);
+    static constexpr unsigned batched_dst_rs = batched_pad_row ? PAD_STRIDE : Bb;
+    static constexpr unsigned blocks_per_slot =
+        batched_pad_block ? (PAD_INNER / block) : 1u;
+    static constexpr unsigned batched_slot_stride =
+        batched_pad_block ? PAD_STRIDE : (A * batched_dst_rs);
+
+    static constexpr size_t dst_elems =
+        pad ? (size_t)(CONFIG_T::N / PAD_INNER) * PAD_STRIDE : (size_t)CONFIG_T::N;
+};
+
+// Element-wise strided-destination transpose for non-identity configs whose inner
+// pad unit is smaller than the innermost output axis (zero-contraction C=1, K=16 on
+// a non-identity input0 such as `ij,ji->ij` or `sbd,b->bsd`). Every output element i
+// (in to_shape row-major order) lands at dst[i * PAD_STRIDE]; the pad tail stays
+// pre-zeroed. Lanes are aligned to LANE_GRAIN so cores never share a 512B cache line.
+template <typename data_T, typename CONFIG_T, unsigned PAD_STRIDE>
+AICORE inline void transpose_elem_pad_inline(__gm__ const data_T* src, __gm__ data_T* dst,
+                                             unsigned lane, unsigned nlanes) {
+    constexpr unsigned N = CONFIG_T::N;
+    constexpr unsigned TILE_COLS = 32u / sizeof(data_T);
+    using TileData = Tile<TileType::Vec, data_T, 1, TILE_COLS, BLayout::RowMajor, -1, -1>;
+    using GlobalShape = pto::Shape<1, 1, 1, 1, -1>;
+    using GlobalData = GlobalTensor<data_T, GlobalShape, pto::Stride<1, 1, 1, TILE_COLS, 1>>;
+
+    constexpr unsigned tileBytes = TILE_COLS * sizeof(data_T);
+    TileData ub0(1, 1), ub1(1, 1);
+    TASSIGN(ub0, 0x0);
+    TASSIGN(ub1, tileBytes);
+    TileData* ub[2] = {&ub0, &ub1};
+
+    constexpr unsigned LANE_GRAIN = 256u;
+    unsigned chunk = (N + nlanes - 1) / nlanes;
+    chunk = (chunk + LANE_GRAIN - 1) / LANE_GRAIN * LANE_GRAIN;
+    unsigned i0 = lane * chunk;
+    unsigned i1 = (i0 + chunk) < N ? (i0 + chunk) : N;
+    if (i0 >= i1) return;
+
+    PermOdometer<CONFIG_T, CONFIG_T::dims> odo;
+    odo.init(i0);
+    unsigned k = 0;
+    for (unsigned i = i0; i < i1; ++i, odo.advance(), ++k) {
+        unsigned p = k & 1u;
+        event_t e_raw = p ? EVENT_ID1 : EVENT_ID0;
+        event_t e_war = p ? EVENT_ID3 : EVENT_ID2;
+        TileData& t = *ub[p];
+        t.SetValidRow(1);
+        t.SetValidCol(1);
+        GlobalData sg(const_cast<__gm__ data_T*>(src + odo.base), GlobalShape(1));
+        GlobalData dg(dst + (size_t)i * PAD_STRIDE, GlobalShape(1));
+
+        if (k >= 2) wait_flag(PIPE_MTE3, PIPE_MTE2, e_war);
+        TLOAD(t, sg);
+        set_flag(PIPE_MTE2, PIPE_MTE3, e_raw);
+        wait_flag(PIPE_MTE2, PIPE_MTE3, e_raw);
+        TSTORE(dg, t);
+        set_flag(PIPE_MTE3, PIPE_MTE2, e_war);
+    }
+    if (k >= 1) wait_flag(PIPE_MTE3, PIPE_MTE2, ((k - 1) & 1u) ? EVENT_ID3 : EVENT_ID2);
+    if (k >= 2) wait_flag(PIPE_MTE3, PIPE_MTE2, ((k - 2) & 1u) ? EVENT_ID3 : EVENT_ID2);
+}
+
 // 2D transpose using the TTRANS hardware tile op (vnchwconv). TTRANS transposes
 // a RowMajor src UB tile into a dst UB tile via a scratch tmp tile; it is general
 // over the valid extents (any validRow x validCol) for our b32/b16 dtypes. The
@@ -129,17 +221,22 @@ AICORE inline void batched_pad_copy_inline(__gm__ const data_T* src, __gm__ data
 // dstStride % 16 == 0 (else it falls back internally to a scalar transpose). The
 // strides are the *UB tile row-strides*, which we control, so we pad the tile
 // widths to always hit the HW path; the logical dims can be arbitrary.
-template <typename data_T, typename CONFIG_T, unsigned DST_PAD = 0>
+template <typename data_T, typename CONFIG_T, unsigned PAD_INNER = 0, unsigned PAD_STRIDE = 0>
 AICORE inline void transpose_2d_inline(__gm__ const data_T* src, __gm__ data_T* dst,
                                        unsigned block_idx, unsigned block_num) {
+    using PG = TransposePadGeom<CONFIG_T, PAD_INNER, PAD_STRIDE>;
     constexpr unsigned srcRows = CONFIG_T::from_shape[0];
     constexpr unsigned srcCols = CONFIG_T::from_shape[1];
 
     // Destination innermost row stride. The transposed output is [srcCols, srcRows]
-    // with natural row stride srcRows; for an input0 transpose feeding the Cube the
-    // innermost (contract) dim is padded to DST_PAD >= srcRows (the pad columns are
-    // pre-zeroed by the caller). DST_PAD == 0 means "no padding" (standalone path).
-    constexpr unsigned dpad = (DST_PAD > srcRows) ? DST_PAD : srcRows;
+    // with natural row stride srcRows. When slot-padding is active:
+    //   - PAD_INNER == srcRows: each transposed row is padded to PAD_STRIDE;
+    //   - PAD_INNER == srcRows * srcCols: all rows sit contiguously inside one
+    //     PAD_STRIDE slot (e.g. 2-axis contraction `ij,ji->`), so dpad stays srcRows.
+    // Zero-contraction PAD_INNER == 1 < srcRows is routed to transpose_elem_pad_inline.
+    static_assert(!PG::pad || (PAD_INNER == srcRows) || (PAD_INNER == srcRows * srcCols),
+                  "2D transpose: PAD_INNER must equal srcRows or srcRows*srcCols");
+    constexpr unsigned dpad = PG::dpad_2d;
 
     // X sub-tile width for vnchwconv: 8 elems (fp32) / 16 elems (fp16).
     constexpr unsigned blk = 32u / sizeof(data_T);
@@ -305,24 +402,26 @@ AICORE inline void transpose_2d_inline(__gm__ const data_T* src, __gm__ data_T* 
 // contraction needs no change — only this marshalling did.
 
 // Case (a): innermost-preserved strided gather. Each of the N/inner contiguous
-// inner runs is copied (through UB) to its natural slot in the dst; its source
-// base offset is the mixed-radix sum of the outer indices times perm_strides.
-// PAD_INNER/PAD_STRIDE pad the destination inner stride (contract C -> K) exactly
-// like the 2D path -- used for an *input0* transpose (contract innermost); equal/
-// zero ⇒ no padding.
-// ROWS/PAD_BATCH express the orthogonal *input1* row pad: the last outer axis is
-// the contract row count (= ROWS = C), and each batch's ROWS valid rows must land
-// at the front of its PAD_BATCH (= K*L1)-wide slot. With ROWS>0 the dst run offset
-// becomes (g/ROWS)*PAD_BATCH + (g%ROWS)*dstStride; both 0 ⇒ contiguous (the default).
-// Runs are distributed across lanes.
-template <typename data_T, typename CONFIG_T, unsigned PAD_INNER = 0, unsigned PAD_STRIDE = 0,
-          unsigned ROWS = 0, unsigned PAD_BATCH = 0>
+// inner runs is copied (through UB) to its slot in dst; its source base offset is
+// the mixed-radix sum of the outer indices times perm_strides.
+// PAD_INNER/PAD_STRIDE express general slot padding: every PAD_INNER logical output
+// elements (= runs_per_slot = PAD_INNER/inner consecutive runs) land contiguously at
+// the front of a PAD_STRIDE-wide slot:
+//   doff = (g / runs_per_slot) * PAD_STRIDE + (g % runs_per_slot) * inner.
+// This handles single-axis and multi-axis input0 contract pad (C -> K), input1
+// tile-col pad (L1 -> Na), and batched input1 row pad (C*L1 -> K*L1) uniformly.
+// Runs are distributed across lanes aligned to slot and 512B cache-line boundaries.
+template <typename data_T, typename CONFIG_T, unsigned PAD_INNER = 0, unsigned PAD_STRIDE = 0>
 AICORE inline void transpose_nd_copy_inline(__gm__ const data_T* src, __gm__ data_T* dst,
                                             unsigned lane, unsigned nlanes) {
+    using PG = TransposePadGeom<CONFIG_T, PAD_INNER, PAD_STRIDE>;
     constexpr unsigned dims  = CONFIG_T::dims;
     constexpr unsigned inner = CONFIG_T::to_shape[dims - 1];
     constexpr unsigned nouter = CONFIG_T::N / inner;
-    constexpr unsigned dstStride = (PAD_STRIDE > inner) ? PAD_STRIDE : inner;
+    static_assert(!PG::pad || (PAD_INNER >= inner && PAD_INNER % inner == 0u),
+                  "ND copy transpose: PAD_INNER must be a positive multiple of innermost axis");
+    constexpr unsigned runs_per_slot = PG::runs_per_slot;
+    constexpr unsigned slot_stride   = PG::copy_slot_stride;
     // Size the copy tile to the contiguous inner run (capped): an inner run <= cap
     // moves as a single wide DMA instead of inner/128 tiny gated chunks. The tile
     // width must be 32-byte aligned (a RowMajor Vec tile requires it), so round the
@@ -347,9 +446,17 @@ AICORE inline void transpose_nd_copy_inline(__gm__ const data_T* src, __gm__ dat
     TASSIGN(ub1, tileBytes);    // the ping-pong load/store do not alias
     TileData* ub[2] = {&ub0, &ub1};
 
+    // Align lane spans to whole slots and 512B cache-line boundaries so adjacent
+    // Vector cores never split a padded slot or clobber a shared cache line.
+    constexpr unsigned slot_bytes = slot_stride * sizeof(data_T);
+    constexpr unsigned slot_lowbit = slot_bytes & (~slot_bytes + 1u);
+    constexpr unsigned slots_per_line = 512u / (slot_lowbit < 512u ? slot_lowbit : 512u);
+    constexpr unsigned g_grain = runs_per_slot * slots_per_line;
     unsigned chunk = (nouter + nlanes - 1) / nlanes;
+    chunk = (chunk + g_grain - 1) / g_grain * g_grain;
     unsigned g0 = lane * chunk;
     unsigned g1 = (g0 + chunk) < nouter ? (g0 + chunk) : nouter;
+    if (g0 >= g1) return;
 
     // Odometer over the outer axes [0, dims-1): decode this lane's first flat index
     // once, then carry per step instead of a per-iteration mixed-radix div/mod.
@@ -358,8 +465,9 @@ AICORE inline void transpose_nd_copy_inline(__gm__ const data_T* src, __gm__ dat
     unsigned k = 0;   // flat chunk counter (drives the double-buffer parity)
     for (unsigned g = g0; g < g1; g++, odo.advance()) {
         __gm__ const data_T* s = src + odo.base;
-        size_t doff = (ROWS > 0) ? (size_t)(g / ROWS) * PAD_BATCH + (size_t)(g % ROWS) * dstStride
-                                 : (size_t)g * dstStride;
+        size_t doff = PG::pad
+                          ? (size_t)(g / runs_per_slot) * slot_stride + (size_t)(g % runs_per_slot) * inner
+                          : (size_t)g * inner;
         __gm__ data_T* d = dst + doff;
         for (unsigned c = 0; c < inner; c += TILE_COLS, k++) {
             unsigned w = (c + TILE_COLS) <= inner ? TILE_COLS : (inner - c);
@@ -506,25 +614,26 @@ AICORE inline void ttrans_block_dyn_inline(__gm__ const data_T* src, __gm__ data
 // stride (the second-innermost axis is source-contiguous), transposed into the
 // [A, Bb] dst slot. Batches are distributed across lanes.
 //
-// Contract padding (K!=C) on a transposed input is expressed by two orthogonal
-// destination knobs, depending on which output axis is the contract dim:
-//   - input0 (contract = innermost Bb): PAD_INNER=C / PAD_STRIDE=K widen each
-//     transposed row's stride Bb -> K (DST_RS), so the per-batch block is A*K.
-//   - input1 (contract = second-innermost A=rows): DST_BLOCK overrides the
-//     per-batch dst block from A*Bb -> K*Bb, landing each batch's A valid rows at
-//     the front of its K-row slot (innermost Bb=L1 is not padded, DST_RS stays Bb).
-// The pad regions are pre-zeroed by the caller; TSTORE writes only the [A,Bb]
-// valid window, so they hold across calls (§2.1 invariant). DST_BLOCK==0 ⇒ default.
+// Slot padding (PAD_INNER -> PAD_STRIDE) covers both single-axis and multi-axis
+// padding uniformly:
+//   - PAD_INNER == Bb: widen each transposed row's stride Bb -> PAD_STRIDE (dstRS),
+//     so each [A, Bb] block occupies A * PAD_STRIDE elements.
+//   - PAD_INNER % (A * Bb) == 0: keep dstRS == Bb and place blocks_per_slot =
+//     PAD_INNER / (A * Bb) contiguous [A, Bb] blocks at the front of each
+//     PAD_STRIDE-wide slot (handles 2-axis C/L1 and batched input1 K!=C with
+//     single- or multi-axis C/L1).
+// The pad regions are pre-zeroed by the caller; TSTORE writes only the [A, Bb]
+// valid window, so they hold across calls (§2.1 invariant).
 //
 // Each per-batch [Bb, A] block is transposed whole when it fits UB (one TTRANS per
 // batch, batches distributed across lanes). When it does not, the block is tiled
 // into BR x BC sub-blocks and the (batch, sub-block) grid is flattened into a 1D
 // work space distributed across lanes -- so a single large per-batch transpose uses
 // the whole vector engine instead of one lane (mirrors the 2D blocked path).
-template <typename data_T, typename CONFIG_T, unsigned PAD_INNER = 0,
-          unsigned PAD_STRIDE = 0, unsigned DST_BLOCK = 0>
+template <typename data_T, typename CONFIG_T, unsigned PAD_INNER = 0, unsigned PAD_STRIDE = 0>
 AICORE inline void transpose_nd_batched_2d_inline(__gm__ const data_T* src, __gm__ data_T* dst,
                                                   unsigned lane, unsigned nlanes) {
+    using PG = TransposePadGeom<CONFIG_T, PAD_INNER, PAD_STRIDE>;
     constexpr unsigned dims = CONFIG_T::dims;
     constexpr unsigned A   = CONFIG_T::to_shape[dims - 2];
     constexpr unsigned Bb  = CONFIG_T::to_shape[dims - 1];
@@ -533,13 +642,12 @@ AICORE inline void transpose_nd_batched_2d_inline(__gm__ const data_T* src, __gm
     static_assert(srcColStride == 1,
                   "ND batched transpose: second-innermost output axis must be "
                   "source-contiguous");
-    // Innermost-axis (input0 contract) padding: widen each transposed row's stride.
-    constexpr bool PAD = (PAD_STRIDE > PAD_INNER);
-    static_assert(!PAD || Bb == PAD_INNER,
-                  "ND batched transpose: a padded innermost axis must be the contract dim");
-    constexpr unsigned dstRS = PAD ? PAD_STRIDE : Bb;        // transposed-row stride in dst
     constexpr unsigned block = A * Bb;                       // source / N-decode geometry (unpadded)
-    constexpr unsigned dblock = DST_BLOCK ? DST_BLOCK : A * dstRS;  // per-batch dst block
+    static_assert(!PG::pad || (PAD_INNER == Bb) || (PAD_INNER % block == 0u),
+                  "ND batched transpose: PAD_INNER must equal Bb or be a multiple of A*Bb");
+    constexpr unsigned dstRS = PG::batched_dst_rs;           // transposed-row stride in dst
+    constexpr unsigned blocks_per_slot = PG::blocks_per_slot;
+    constexpr unsigned slot_stride = PG::batched_slot_stride;
     constexpr unsigned nbatch = CONFIG_T::N / block;
 
     // Does a whole per-batch [Bb, A] block (src + dst + tmp UB tiles) fit UB?
@@ -549,16 +657,28 @@ AICORE inline void transpose_nd_batched_2d_inline(__gm__ const data_T* src, __gm
     constexpr bool FITS = blockBytes <= 184u * 1024u;
 
     if constexpr (FITS) {
+        // Align lane spans to whole slots and 512B cache-line boundaries so adjacent
+        // Vector cores never split a padded slot or clobber a shared cache line on
+        // small-block batched transposes (e.g. kij,jkl->il or bij,bjlk->bikl).
+        constexpr unsigned slot_bytes = slot_stride * sizeof(data_T);
+        constexpr unsigned slot_lowbit = slot_bytes & (~slot_bytes + 1u);
+        constexpr unsigned slots_per_line = 512u / (slot_lowbit < 512u ? slot_lowbit : 512u);
+        constexpr unsigned b_grain = blocks_per_slot * slots_per_line;
         unsigned chunk = (nbatch + nlanes - 1) / nlanes;
+        chunk = (chunk + b_grain - 1) / b_grain * b_grain;
         unsigned b0 = lane * chunk;
         unsigned b1 = (b0 + chunk) < nbatch ? (b0 + chunk) : nbatch;
+        if (b0 >= b1) return;
 
         // Odometer over the batch axes [0, dims-2): the trailing two axes form the
         // per-batch [Bb, A] transpose, so only the leading axes index the source base.
         PermOdometer<CONFIG_T, dims - 2> odo;
         odo.init(b0);
         for (unsigned b = b0; b < b1; b++, odo.advance()) {
-            ttrans_block_inline<data_T, Bb, A, srcRowStride, dstRS>(src + odo.base, dst + (size_t)b * dblock);
+            size_t dst_base = PG::batched_pad_block
+                ? (size_t)(b / blocks_per_slot) * slot_stride + (size_t)(b % blocks_per_slot) * block
+                : (size_t)b * slot_stride;
+            ttrans_block_inline<data_T, Bb, A, srcRowStride, dstRS>(src + odo.base, dst + dst_base);
         }
     } else {
         // Blocked: tile each [Bb, A] block into BR x BC sub-blocks; flatten
@@ -589,9 +709,12 @@ AICORE inline void transpose_nd_batched_2d_inline(__gm__ const data_T* src, __gm
             unsigned c0 = (sb % nBC) * BC;             // along A  (source cols)
             unsigned rb = (Bb - r0) < BR ? (Bb - r0) : BR;
             unsigned cb = (A - c0) < BC ? (A - c0) : BC;
+            size_t dst_base = PG::batched_pad_block
+                ? (size_t)(b / blocks_per_slot) * slot_stride + (size_t)(b % blocks_per_slot) * block
+                : (size_t)b * slot_stride;
             ttrans_block_dyn_inline<data_T, BR, BC, srcRowStride, dstRS>(
                 src + src_base + (size_t)r0 * srcRowStride + c0,
-                dst + (size_t)b * dblock + (size_t)c0 * dstRS + r0, rb, cb);
+                dst + dst_base + (size_t)c0 * dstRS + r0, rb, cb);
         }
     }
 }
@@ -603,16 +726,16 @@ AICORE inline void transpose_nd_batched_2d_inline(__gm__ const data_T* src, __gm
 // are the caller's vector-lane index/count: standalone pure-AIV launch passes
 // block_idx/block_num; the fused mix-kernel passes block_idx*2+subblockid over
 // block_num*2 sub-block lanes.
-// PAD_INNER/PAD_STRIDE pad the destination's innermost (contract) dim from
-// PAD_INNER to PAD_STRIDE (>= PAD_INNER) for an input0 transpose feeding the Cube;
-// the pad region is pre-zeroed by the caller. Both 0 (or equal) ⇒ no padding.
+// PAD_INNER/PAD_STRIDE pad every PAD_INNER logical output elements into a
+// PAD_STRIDE-wide slot (pre-zeroed by the caller); both 0 (or equal) ⇒ no padding.
 template <typename data_T, typename CONFIG_T, unsigned PAD_INNER = 0, unsigned PAD_STRIDE = 0>
 AICORE inline void transpose_inline(__gm__ const data_T* data, __gm__ data_T* res,
                                     unsigned lane, unsigned nlanes) {
+    using PG = TransposePadGeom<CONFIG_T, PAD_INNER, PAD_STRIDE>;
     if constexpr (IsIdentityPerm<CONFIG_T>::value) {
-        if constexpr (PAD_INNER > 0 && PAD_STRIDE > PAD_INNER) {
-            // Identity input feeding the Cube with a padded contract dim: copy the
-            // [N/PAD_INNER, PAD_INNER] rows into a PAD_STRIDE-wide destination.
+        if constexpr (PG::pad) {
+            // Identity input feeding the Cube with slot padding: copy each
+            // PAD_INNER-wide row into a PAD_STRIDE-wide destination slot.
             padded_copy_inline<data_T>(data, res, CONFIG_T::N / PAD_INNER, PAD_INNER, PAD_STRIDE, lane, nlanes);
         } else {
             unsigned chunk = (CONFIG_T::N + nlanes - 1) / nlanes;
@@ -624,8 +747,14 @@ AICORE inline void transpose_inline(__gm__ const data_T* data, __gm__ data_T* re
             unsigned end = (start + chunk) < CONFIG_T::N ? (start + chunk) : CONFIG_T::N;
             transpose_copy_inline<data_T, CONFIG_T>(data, res, start, end);
         }
+    } else if constexpr (PG::elem_pad) {
+        // Zero-contraction (C=1, K=16) non-identity transpose: PAD_INNER < inner, so
+        // adjacent elements along the innermost output axis are non-contiguous in dst.
+        static_assert(PAD_INNER == 1u,
+                      "transpose_inline: PAD_INNER < innermost axis only supported for PAD_INNER == 1");
+        transpose_elem_pad_inline<data_T, CONFIG_T, PAD_STRIDE>(data, res, lane, nlanes);
     } else if constexpr (CONFIG_T::dims == 2) {
-        transpose_2d_inline<data_T, CONFIG_T, PAD_STRIDE>(data, res, lane, nlanes);
+        transpose_2d_inline<data_T, CONFIG_T, PAD_INNER, PAD_STRIDE>(data, res, lane, nlanes);
     } else if constexpr (CONFIG_T::perm[CONFIG_T::dims - 1] == CONFIG_T::dims - 1) {
         // N-D, innermost axis preserved -> strided gather of contiguous inner runs.
         transpose_nd_copy_inline<data_T, CONFIG_T, PAD_INNER, PAD_STRIDE>(data, res, lane, nlanes);
@@ -636,28 +765,81 @@ AICORE inline void transpose_inline(__gm__ const data_T* data, __gm__ data_T* re
 }
 
 // input1 marshalling for K!=C with batching (I>1) and a *non-identity* permutation.
-// input1's matmul layout is [batch.., C, L1]; the contract C is the second-innermost
-// (row) axis, so padding lands each batch's ROWS(=C) valid rows at the front of its
-// PAD_ROWS(=K)-row slot (per-batch dst block PAD_ROWS*INNER, the tail rows pre-zeroed)
-// -- the row-pad analogue of transpose_inline's innermost-pad. Identity input1 is the
-// simple contiguous repack and is handled by the caller (batched_pad_copy_inline);
-// only the two non-identity N-D shapes reach here.
+// Each batch's ROWS*INNER (= C*L1) valid elements sit contiguously in to_shape order
+// and must land at the front of its PAD_ROWS*INNER (= K*L1) slot in ws1 (the tail
+// rows pre-zeroed). Delegating to transpose_inline's slot-padding handles 2D and N-D,
+// multi-axis C/L1, and zero-contraction (ROWS==1) uniformly.
 template <typename data_T, typename CONFIG_T, unsigned ROWS, unsigned PAD_ROWS, unsigned INNER>
 AICORE inline void transpose_inline_rowpad(__gm__ const data_T* data, __gm__ data_T* res,
                                            unsigned lane, unsigned nlanes) {
-    static_assert(CONFIG_T::dims >= 3,
-                  "input1 row-pad transpose: batching (I>1) implies a >=3D operand");
-    constexpr unsigned PAD_BATCH = PAD_ROWS * INNER;   // K*L1 per-batch dst block
-    if constexpr (CONFIG_T::perm[CONFIG_T::dims - 1] == CONFIG_T::dims - 1) {
-        // innermost (L1) preserved -> strided gather; pad each batch's C rows into
-        // its K-row slot via the (ROWS, PAD_BATCH) knob (innermost L1 unpadded).
-        transpose_nd_copy_inline<data_T, CONFIG_T, 0, 0, ROWS, PAD_BATCH>(data, res, lane, nlanes);
-    } else {
-        // innermost changes -> batched 2D TTRANS; the trailing axes are [C, L1], so
-        // override the per-batch dst block C*L1 -> K*L1 (DST_BLOCK); L1 stays unpadded.
-        transpose_nd_batched_2d_inline<data_T, CONFIG_T, 0, 0, PAD_BATCH>(data, res, lane, nlanes);
-    }
+    transpose_inline<data_T, CONFIG_T, ROWS * INNER, PAD_ROWS * INNER>(data, res, lane, nlanes);
 }
+
+// Compile-time self-test for multi-axis and zero-contraction transpose slot padding
+// (mirrors gate_selftest in pto_einsum_matmul.h; zero runtime cost).
+namespace transpose_pad_selftest {
+template <unsigned D0, unsigned D1>
+struct Cfg2D {
+    static constexpr unsigned dims = 2;
+    static constexpr unsigned N = D0 * D1;
+    static constexpr unsigned from_shape[2] = {D1, D0};
+    static constexpr unsigned to_shape[2] = {D0, D1};
+    static constexpr unsigned perm[2] = {1, 0};
+    static constexpr unsigned perm_strides[2] = {1, D0};
+};
+template <unsigned D0, unsigned D1, unsigned D2>
+struct Cfg3D {
+    static constexpr unsigned dims = 3;
+    static constexpr unsigned N = D0 * D1 * D2;
+    static constexpr unsigned to_shape[3] = {D0, D1, D2};
+};
+template <unsigned D0, unsigned D1, unsigned D2, unsigned D3>
+struct Cfg4D {
+    static constexpr unsigned dims = 4;
+    static constexpr unsigned N = D0 * D1 * D2 * D3;
+    static constexpr unsigned to_shape[4] = {D0, D1, D2, D3};
+};
+// jik,jkl->il: input0 to_shape=(16,3,4), C=3*4=12 -> K=16 (3 runs of 4 per slot).
+using G_jik = TransposePadGeom<Cfg3D<16, 3, 4>, 12, 16>;
+static_assert(!G_jik::elem_pad && G_jik::runs_per_slot == 3u && G_jik::copy_slot_stride == 16u &&
+                  G_jik::dst_elems == 16u * 16u,
+              "pad regression: multi-axis C ND copy must group runs_per_slot=C/inner");
+// kij,jkl->il: input0 to_shape=(16,3,4), batched 2D [3,4], C=12=A*Bb -> K=16.
+static_assert(G_jik::batched_pad_block && G_jik::blocks_per_slot == 1u && G_jik::batched_dst_rs == 4u &&
+                  G_jik::batched_slot_stride == 16u,
+              "pad regression: 2-axis C ND batched-2D must pad per-block slot, not row stride");
+// ij,kjl->ikl: input1 to_shape=(32,3,50), L1=3*50=150 -> Na=256 (3 runs of 50 per slot).
+using G_kjl = TransposePadGeom<Cfg3D<32, 3, 50>, 150, 256>;
+static_assert(!G_kjl::elem_pad && G_kjl::runs_per_slot == 3u && G_kjl::copy_slot_stride == 256u &&
+                  G_kjl::dst_elems == 32u * 256u,
+              "pad regression: multi-axis L1 B_PADDED must group runs_per_slot=L1/inner");
+// bij,bkjl->bikl: input1 to_shape=(4,20,3,16), C*L1=20*48=960 -> K*L1=32*48=1536.
+using G_bkjl = TransposePadGeom<Cfg4D<4, 20, 3, 16>, 20 * 48, 32 * 48>;
+static_assert(!G_bkjl::elem_pad && G_bkjl::runs_per_slot == 60u && G_bkjl::copy_slot_stride == 32u * 48u &&
+                  G_bkjl::dst_elems == 4u * 32u * 48u,
+              "pad regression: batched multi-axis L1 rowpad copy must group runs_per_slot=C*L1/inner");
+// bijc,bckj->bik: inp1 to_shape=(4,10,2,16), C=10*2=20 -> K=32, L1=16 (A=2, Bb=16, 10 blocks/slot).
+using G_bckj = TransposePadGeom<Cfg4D<4, 10, 2, 16>, 20 * 16, 32 * 16>;
+static_assert(G_bckj::batched_pad_block && G_bckj::blocks_per_slot == 10u && G_bckj::batched_dst_rs == 16u &&
+                  G_bckj::batched_slot_stride == 32u * 16u && G_bckj::dst_elems == 4u * 32u * 16u,
+              "pad regression: batched multi-axis C rowpad 2D must group blocks_per_slot=C*L1/(A*Bb)");
+// ij,ji->ij: 2D zero-contraction C=1, K=16 on to_shape=(6,4).
+using G_ijji = TransposePadGeom<Cfg2D<6, 4>, 1, 16>;
+static_assert(G_ijji::elem_pad && G_ijji::dst_elems == 24u * 16u,
+              "pad regression: 2D zero-contraction (C=1, K=16) must route to elem_pad");
+// sbd,b->bsd: 3D zero-contraction C=1, K=16 on to_shape=(4,8,16).
+using G_sbd = TransposePadGeom<Cfg3D<4, 8, 16>, 1, 16>;
+static_assert(G_sbd::elem_pad && G_sbd::dst_elems == 4u * 8u * 16u * 16u,
+              "pad regression: 3D zero-contraction (C=1, K=16) must route to elem_pad");
+// ij,ji->: 2D full-tensor contraction C=3*4=12 -> K=16 keeps dpad=4 (contiguous in slot).
+using G_dot2d = TransposePadGeom<Cfg2D<3, 4>, 12, 16>;
+static_assert(!G_dot2d::elem_pad && G_dot2d::dpad_2d == 4u && G_dot2d::dst_elems == 16u,
+              "pad regression: 2D full-tensor C=N must not pad inner row stride");
+// bhi,bjh->bhij: batched zero-contraction input1 to_shape=(2,4,16), C*L1=16==Bb -> K*L1=256.
+using G_bjh = TransposePadGeom<Cfg3D<2, 4, 16>, 16, 256>;
+static_assert(G_bjh::batched_pad_row && G_bjh::batched_dst_rs == 256u && G_bjh::dst_elems == 2u * 4u * 256u,
+              "pad regression: batched-2D with PAD_INNER==Bb must pad row stride to PAD_STRIDE");
+} // namespace transpose_pad_selftest
 
 template <typename data_T, typename CONFIG_T>
 __global__ AICORE void transpose_kernel_standalone(__gm__ const data_T* data, __gm__ data_T* res) {

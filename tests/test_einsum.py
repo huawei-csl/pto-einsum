@@ -102,6 +102,16 @@ from pto_einsum import einsum, EinsumBuilder
     ("ji, jk -> ik", (20, 32), (20, 128)),         # transposed input0 + K != C
     # batched K != C (I > 1): per-batch K-row repack of ws1 (batched_pad_copy_inline).
     ("bij, bjk -> bik", (8, 16, 20), (8, 20, 64)),
+    # multi-axis C/L1 and zero-contraction (C=1, K=16) non-identity padded transposes:
+    # exercises slot-padding across ND copy, ND batched-2D, and element-strided paths.
+    ("jik, jkl -> il", (3, 16, 4), (3, 4, 16)),           # multi-axis C=12 -> K=16 (inp0 ND copy)
+    ("kij, jkl -> il", (4, 16, 3), (3, 4, 16)),           # multi-axis C=12 -> K=16 (inp0 batched-2D)
+    ("ij, kjl -> ikl", (16, 32), (3, 32, 50)),            # multi-axis L1=150 -> Na=256 (inp1 B_PADDED)
+    ("bij, bkjl -> bikl", (4, 16, 20), (4, 3, 20, 16)),   # batched multi-axis L1 rowpad (inp1 ND copy)
+    ("bijc, bckj -> bik", (4, 16, 2, 10), (4, 10, 16, 2)),  # batched multi-axis C rowpad (inp1 batched-2D, blocks_per_slot=10)
+    ("ij, ji -> ij", (4, 6), (6, 4)),                     # 2D zero-contraction C=1, K=16 (inp0 elem_pad)
+    ("sbd, b -> bsd", (8, 4, 16), (4,)),                  # 3D zero-contraction C=1, K=16 (inp0 elem_pad)
+    ("b, sbd -> bsd", (4,), (8, 4, 16)),                  # 3D zero-contraction C=1, K=16 (inp1 rowpad)
 
     # --- elementwise (Hadamard): no contraction, identical index order ---
     # Routed to the streaming Vector kernel, not a batch of 1x1x1 matmuls. Sizes hit
