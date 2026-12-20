@@ -448,6 +448,65 @@ def test_cleanup():
     assert not os.path.exists(builder.target_dir)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_elementwise_multi_op_sequence(dtype):
+    # Regression guard for elementwise_mul_kernel_standalone exit drain and 1D tail
+    # dynamic GlobalTensor shape (validCol == gShape4): run small unaligned-tail ops
+    # and a multi-block + partial-tail op back-to-back with cleanup between.
+    if TEST_DEVICE != "npu":
+        pytest.skip("Vector exit-barrier / dynamic-shape regression is NPU-only")
+
+    cases = [
+        ("i, i -> i", (17,), (17,)),
+        ("i, i -> i", (1000,), (1000,)),
+        ("i, i -> i", (4113,), (4113,)),
+        ("ij, ij -> ij", (7, 13), (7, 13)),
+    ]
+    rtol, atol = (1e-4, 1e-4) if dtype == torch.float32 else (1e-2, 1e-2)
+    for equation, shape0, shape1 in cases:
+        torch.manual_seed(0)
+        inp0 = torch.rand(shape0, dtype=dtype, device=TEST_DEVICE)
+        inp1 = torch.rand(shape1, dtype=dtype, device=TEST_DEVICE)
+        builder = EinsumBuilder(equation, [shape0, shape1], dtype, device=TEST_DEVICE)
+        try:
+            result = builder.build()(inp0, inp1)
+            expected = torch.einsum(equation, inp0, inp1).to(dtype=torch.float32)
+            torch.testing.assert_close(result, expected, rtol=rtol, atol=atol)
+        finally:
+            builder.cleanup()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_non_direct_output_multi_op_sequence(dtype):
+    # Regression guard for stage-3 non-OUT_DIRECT einsum_fused_kernel exit drain and
+    # 1D tail dynamic GlobalTensor shape: all cases keep out_fusible=0 and non-identity
+    # output even under operand-swap, forcing stage-3 output transpose. `abc,cd->bad`
+    # preserves the innermost axis (perm=(1,0,2)) and hits transpose_nd_copy_inline,
+    # which has no internal trailing pipe_barrier(PIPE_ALL).
+    if TEST_DEVICE != "npu":
+        pytest.skip("stage-3 Vector output-transpose regression is NPU-only")
+
+    cases = [
+        ("abc, cd -> bad", (3, 5, 16), (16, 7)),
+        ("bij, bjk -> ikb", (4, 16, 16), (4, 16, 16)),
+        ("abc, cd -> bda", (3, 5, 16), (16, 7)),
+    ]
+    rtol, atol = (1e-4, 1e-4) if dtype == torch.float32 else (1e-2, 1e-2)
+    for equation, shape0, shape1 in cases:
+        torch.manual_seed(0)
+        inp0 = torch.rand(shape0, dtype=dtype, device=TEST_DEVICE)
+        inp1 = torch.rand(shape1, dtype=dtype, device=TEST_DEVICE)
+        builder = EinsumBuilder(equation, [shape0, shape1], dtype, device=TEST_DEVICE)
+        try:
+            runner = builder.build()
+            assert "out_fusible = 0" in builder.cpp_code
+            result = runner(inp0, inp1)
+            expected = torch.einsum(equation, inp0, inp1).to(dtype=torch.float32)
+            torch.testing.assert_close(result, expected, rtol=rtol, atol=atol)
+        finally:
+            builder.cleanup()
+
+
 if __name__ == "__main__":
     import sys
     sys.exit(pytest.main([__file__]))

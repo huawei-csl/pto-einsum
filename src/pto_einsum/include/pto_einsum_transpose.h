@@ -26,11 +26,12 @@ AICORE inline constexpr unsigned copy_tile_cap() { return 16384u / sizeof(data_T
 // drive this per chunk.
 template <typename data_T, unsigned TILE_COLS, typename TileT>
 AICORE inline void copy_chunk_through_ub(TileT& ubTile, __gm__ const data_T* src, __gm__ data_T* dst, unsigned w) {
-    using GlobalData = GlobalTensor<data_T, pto::Shape<1, 1, 1, 1, TILE_COLS>, pto::Stride<1, 1, 1, TILE_COLS, 1>>;
+    using GlobalShape = pto::Shape<1, 1, 1, 1, -1>;
+    using GlobalData = GlobalTensor<data_T, GlobalShape, pto::Stride<1, 1, 1, TILE_COLS, 1>>;
     ubTile.SetValidRow(1);
     ubTile.SetValidCol(w);
-    GlobalData sg(const_cast<__gm__ data_T*>(src));
-    GlobalData dg(dst);
+    GlobalData sg(const_cast<__gm__ data_T*>(src), GlobalShape(w));
+    GlobalData dg(dst, GlobalShape(w));
 
     TLOAD(ubTile, sg);
 
@@ -331,7 +332,8 @@ AICORE inline void transpose_nd_copy_inline(__gm__ const data_T* src, __gm__ dat
                                        ? align_up(inner, 32u / sizeof(data_T))
                                        : copy_tile_cap<data_T>();
     using TileData = Tile<TileType::Vec, data_T, 1, TILE_COLS, BLayout::RowMajor, -1, -1>;
-    using GlobalData = GlobalTensor<data_T, pto::Shape<1, 1, 1, 1, TILE_COLS>,
+    using GlobalShape = pto::Shape<1, 1, 1, 1, -1>;
+    using GlobalData = GlobalTensor<data_T, GlobalShape,
                                     pto::Stride<1, 1, 1, TILE_COLS, 1>>;
 
     // Double-buffered GM->GM copy: ping-pong two UB tiles so the MTE2 load of chunk
@@ -369,8 +371,8 @@ AICORE inline void transpose_nd_copy_inline(__gm__ const data_T* src, __gm__ dat
             TileData& t = *ub[p];
             t.SetValidRow(1);
             t.SetValidCol(w);
-            GlobalData sg(const_cast<__gm__ data_T*>(s + c));
-            GlobalData dg(d + c);
+            GlobalData sg(const_cast<__gm__ data_T*>(s + c), GlobalShape(w));
+            GlobalData dg(d + c, GlobalShape(w));
 
             if (k >= 2) wait_flag(PIPE_MTE3, PIPE_MTE2, e_war);   // this buffer free
             TLOAD(t, sg);
@@ -667,6 +669,8 @@ __global__ AICORE void transpose_kernel_standalone(__gm__ const data_T* data, __
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
         transpose_inline<data_T, CONFIG_T>(data, res, get_block_idx(), get_block_num());
+        // Drain the final MTE3 store before the core retires.
+        pipe_barrier(PIPE_ALL);
     }
 }
 

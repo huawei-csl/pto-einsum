@@ -27,8 +27,9 @@ namespace pto_einsum {
 template <typename data_T, unsigned CAP>
 AICORE inline void elementwise_mul_block(__gm__ const data_T* in0, __gm__ const data_T* in1,
                                          __gm__ float* res, unsigned base, unsigned valid) {
-    using GlobIn  = GlobalTensor<data_T, pto::Shape<1, 1, 1, 1, CAP>, pto::Stride<1, 1, 1, CAP, 1>>;
-    using GlobOut = GlobalTensor<float,  pto::Shape<1, 1, 1, 1, CAP>, pto::Stride<1, 1, 1, CAP, 1>>;
+    using Shape1D = pto::Shape<1, 1, 1, 1, -1>;
+    using GlobIn  = GlobalTensor<data_T, Shape1D, pto::Stride<1, 1, 1, CAP, 1>>;
+    using GlobOut = GlobalTensor<float,  Shape1D, pto::Stride<1, 1, 1, CAP, 1>>;
     using TileIn = Tile<TileType::Vec, data_T, 1, CAP, BLayout::RowMajor, -1, -1>;   // dynamic valid
     using TileF  = Tile<TileType::Vec, float,  1, CAP, BLayout::RowMajor, -1, -1>;
 
@@ -43,9 +44,9 @@ AICORE inline void elementwise_mul_block(__gm__ const data_T* in0, __gm__ const 
     af.SetValidRow(1); af.SetValidCol(valid);
     bf.SetValidRow(1); bf.SetValidCol(valid);
 
-    GlobIn g0(const_cast<__gm__ data_T*>(in0 + base));
-    GlobIn g1(const_cast<__gm__ data_T*>(in1 + base));
-    GlobOut gr(res + base);
+    GlobIn g0(const_cast<__gm__ data_T*>(in0 + base), Shape1D(valid));
+    GlobIn g1(const_cast<__gm__ data_T*>(in1 + base), Shape1D(valid));
+    GlobOut gr(res + base, Shape1D(valid));
 
     TLOAD(a, g0);
     TLOAD(b, g1);
@@ -99,6 +100,8 @@ __global__ AICORE void elementwise_mul_kernel_standalone(
         set_mask_norm();
         set_vector_mask((uint64_t)-1, (uint64_t)-1);
         elementwise_mul_inline<data_T, CONFIG_T>(in0, in1, res, get_block_idx(), get_block_num());
+        // Drain the final MTE3 store before the core retires (mirrors broadcast_mul_kernel_standalone).
+        pipe_barrier(PIPE_ALL);
     }
 }
 
@@ -261,8 +264,9 @@ AICORE inline void bcast_col_inline(__gm__ const data_T* a, __gm__ const data_T*
 template <typename data_T, unsigned CAP, unsigned BBYTES>
 AICORE inline void bcast_scalar_block(__gm__ const data_T* a, float scalar, __gm__ float* res,
                                       unsigned valid) {
-    using GIn  = GlobalTensor<data_T, pto::Shape<1, 1, 1, 1, CAP>, pto::Stride<1, 1, 1, CAP, 1>>;
-    using GOut = GlobalTensor<float,  pto::Shape<1, 1, 1, 1, CAP>, pto::Stride<1, 1, 1, CAP, 1>>;
+    using Shape1D = pto::Shape<1, 1, 1, 1, -1>;
+    using GIn  = GlobalTensor<data_T, Shape1D, pto::Stride<1, 1, 1, CAP, 1>>;
+    using GOut = GlobalTensor<float,  Shape1D, pto::Stride<1, 1, 1, CAP, 1>>;
     using TIn = Tile<TileType::Vec, data_T, 1, CAP, BLayout::RowMajor, -1, -1>;
     using TF  = Tile<TileType::Vec, float,  1, CAP, BLayout::RowMajor, -1, -1>;
     TIn ta; TF dst;
@@ -270,8 +274,8 @@ AICORE inline void bcast_scalar_block(__gm__ const data_T* a, float scalar, __gm
     TASSIGN(dst, BBYTES + sizeof(data_T) * CAP);
     ta.SetValidRow(1);  ta.SetValidCol(valid);
     dst.SetValidRow(1); dst.SetValidCol(valid);
-    GIn ga(const_cast<__gm__ data_T*>(a));
-    GOut gr(res);
+    GIn ga(const_cast<__gm__ data_T*>(a), Shape1D(valid));
+    GOut gr(res, Shape1D(valid));
     TLOAD(ta, ga);
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -301,11 +305,12 @@ AICORE inline void bcast_scalar_inline(__gm__ const data_T* a, __gm__ const data
     constexpr unsigned sizeB_pad = (sizeB + BLK - 1) / BLK * BLK;  // 32B-aligned tile cols
     // Load the (small) broadcast operand once into UB at offset 0, then read each group's
     // scalar with GetValue. The per-block streaming tiles live above it (see CONFIG_BCAST_B_BYTES).
-    using GB = GlobalTensor<data_T, pto::Shape<1, 1, 1, 1, sizeB_pad>, pto::Stride<1, 1, 1, sizeB_pad, 1>>;
+    using ShapeB = pto::Shape<1, 1, 1, 1, -1>;
+    using GB = GlobalTensor<data_T, ShapeB, pto::Stride<1, 1, 1, sizeB_pad, 1>>;
     using TB = Tile<TileType::Vec, data_T, 1, sizeB_pad, BLayout::RowMajor, -1, -1>;
     TB bt; TASSIGN(bt, 0x0);
     bt.SetValidRow(1); bt.SetValidCol(sizeB);
-    GB gb(const_cast<__gm__ data_T*>(b));
+    GB gb(const_cast<__gm__ data_T*>(b), ShapeB(sizeB));
     TLOAD(bt, gb);
     set_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);   // B-vector load -> scalar reads
     wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID2);

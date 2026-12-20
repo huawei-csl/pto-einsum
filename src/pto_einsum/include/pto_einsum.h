@@ -174,6 +174,8 @@ __global__ AICORE void einsum_fused_kernel(
             unsigned lane = get_block_idx() * 2 + get_subblockid();
             unsigned nlanes = get_block_num() * 2;
             transpose_inline<float, typename CONFIG_T::tpose_out_conf>(ws_res, res, lane, nlanes);
+            // Drain the final stage-3 MTE3 store before the Vector core retires.
+            pipe_barrier(PIPE_ALL);
         }
 #endif  // EINSUM_STAGE_STOP >= 3
     }

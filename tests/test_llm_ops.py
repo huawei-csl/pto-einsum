@@ -122,6 +122,9 @@ BROADCAST_CASES = [
     # last lane over-reads past the operand buffer (was NaN before the runtime-dim fix).
     ("bsd, d -> bsd",     (2, 16, 512),  (512,)),       # rms_norm Cc=512, Rr=32 over ~8 lanes
     ("bshd, sd -> bshd",  (4, 32, 8, 64),(32, 64)),     # rope Cc=64, Outer=128, multi-lane
+    # Unaligned sizeB and sub-TILE Inner: exercises dynamic Shape<1,1,1,1,-1> in both
+    # bcast_scalar_inline (sizeB=5 < sizeB_pad) and bcast_scalar_block (valid=28 < 4096).
+    ("hqk, h -> hqk",     (5, 4, 7),     (5,)),         # mode 1, unaligned sizeB + tail
 ]
 
 

@@ -217,3 +217,44 @@ def test_transpose(shape, perm, dtype, build_dir):
 
     diff = torch.max(torch.abs(expected - res_cpu)).item()
     assert diff < 1e-4, f"Mismatch! Shape: {shape}, Perm: {perm}, Dtype: {dtype}, Diff: {diff}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_transpose_multi_op_sequence(dtype, build_dir):
+    # Regression guard for transpose_kernel_standalone exit drain and 1D tail dynamic
+    # GlobalTensor shape (copy_chunk_through_ub / transpose_nd_copy_inline): run small
+    # unaligned identity and N-D strided-copy transposes back-to-back with cleanup.
+    npu_arch = os.environ.get("NPU_ARCH", "dav-2201").strip()
+    dtype_str, c_type = ("float", ctypes.c_float) if dtype == torch.float32 else ("half", ctypes.c_uint16)
+    cases = [
+        ((17,), (0,)),
+        ((3, 5, 7), (1, 0, 2)),
+        ((10, 20), (1, 0)),
+        ((256, 256), (1, 0)),
+    ]
+    for shape, perm in cases:
+        torch.manual_seed(0)
+        new_shape, perm_strides = get_transpose_config(shape, perm)
+        cpp_code = generate_transpose_cpp("tpose_config", shape, perm, perm_strides, new_shape, dtype_str)
+        lib, target_dir = compile_and_load(cpp_code, build_dir, npu_arch)
+        try:
+            lib.run_transpose.argtypes = [ctypes.POINTER(c_type), ctypes.POINTER(c_type), ctypes.c_void_p]
+            lib.run_transpose.restype = None
+            inp = torch.rand(shape, dtype=dtype)
+            expected = inp.permute(perm).contiguous()
+            npu_inp = inp.npu()
+            npu_out = torch.zeros(new_shape, dtype=dtype, device="npu")
+            torch.npu.synchronize()
+            stream_ptr = torch.npu.current_stream()._as_parameter_
+            lib.run_transpose(
+                ctypes.cast(npu_inp.data_ptr(), ctypes.POINTER(c_type)),
+                ctypes.cast(npu_out.data_ptr(), ctypes.POINTER(c_type)),
+                stream_ptr,
+            )
+            torch.npu.synchronize()
+            res_cpu = npu_out.cpu()
+        finally:
+            del lib
+            shutil.rmtree(target_dir, ignore_errors=True)
+        diff = torch.max(torch.abs(expected - res_cpu)).item()
+        assert diff < 1e-4, f"Mismatch! Shape: {shape}, Perm: {perm}, Dtype: {dtype}, Diff: {diff}"
