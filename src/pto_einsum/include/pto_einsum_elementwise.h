@@ -172,6 +172,16 @@ AICORE inline unsigned bcast_baseB(unsigned g) {
 template <typename data_T, unsigned RB, unsigned CC>
 AICORE inline void bcast_col_block(__gm__ const data_T* a, __gm__ const data_T* b,
                                    __gm__ float* res, unsigned rb) {
+    static_assert(RB < 4096u, "bcast_col_block: RB must be < 4096 for TLOAD");
+    // Pad UB tile widths to a 32-byte granule (BLK = 8 fp32 / 16 fp16) so arbitrary
+    // logical CC (e.g. 1, 12, 20) satisfies Tile::Cols and TASSIGN 32B alignment,
+    // while GM shapes and SetValidCol keep the real CC.
+    constexpr unsigned BLK = 32u / sizeof(data_T);
+    constexpr unsigned CC_PAD = align_up(CC, BLK);
+    constexpr size_t aBytes = sizeof(data_T) * RB * CC_PAD;
+    constexpr size_t bBytes = sizeof(data_T) * CC_PAD;
+    constexpr size_t dstBytes = sizeof(float) * RB * CC_PAD;
+
     // The row count is a runtime extent (rb <= RB): a lane's trailing block has fewer
     // than RB rows, so a static RB-row GM shape would make TLOAD/TSTORE over-read /
     // over-write past the operand buffer (OOB -> NaN at the last lane). Use a dynamic
@@ -180,22 +190,18 @@ AICORE inline void bcast_col_block(__gm__ const data_T* a, __gm__ const data_T* 
     using GA = GlobalTensor<data_T, SA, pto::Stride<1, 1, 1, CC, 1>>;
     using GB = GlobalTensor<data_T, pto::Shape<1, 1, 1, 1, CC>,  pto::Stride<1, 1, 1, CC, 1>>;
     using GR = GlobalTensor<float,  SA, pto::Stride<1, 1, 1, CC, 1>>;
-    using TA  = Tile<TileType::Vec, data_T, RB, CC, BLayout::RowMajor, -1, -1>;
-    using TB  = Tile<TileType::Vec, data_T, 1,  CC, BLayout::RowMajor, -1, -1>;
-    using TF  = Tile<TileType::Vec, float,  RB, CC, BLayout::RowMajor, -1, -1>;
-    using TBF = Tile<TileType::Vec, float,  1,  CC, BLayout::RowMajor, -1, -1>;
+    using TA  = Tile<TileType::Vec, data_T, RB, CC_PAD, BLayout::RowMajor, -1, -1>;
+    using TB  = Tile<TileType::Vec, data_T, 1,  CC_PAD, BLayout::RowMajor, -1, -1>;
+    using TF  = Tile<TileType::Vec, float,  RB, CC_PAD, BLayout::RowMajor, -1, -1>;
+    using TBF = Tile<TileType::Vec, float,  1,  CC_PAD, BLayout::RowMajor, -1, -1>;
 
-    TA ta; TB tb; TF dst; TBF bf; TF af;
+    TA ta; TB tb; TF dst;
     TASSIGN(ta,  0x0);
-    TASSIGN(tb,  sizeof(data_T) * RB * CC);
-    TASSIGN(dst, sizeof(data_T) * RB * CC + sizeof(data_T) * CC);
-    TASSIGN(af,  sizeof(data_T) * RB * CC + sizeof(data_T) * CC + sizeof(float) * RB * CC);
-    TASSIGN(bf,  sizeof(data_T) * RB * CC + sizeof(data_T) * CC + sizeof(float) * RB * CC * 2);
-    ta.SetValidRow(rb); ta.SetValidCol(CC);
-    tb.SetValidRow(1);  tb.SetValidCol(CC);
+    TASSIGN(tb,  aBytes);
+    TASSIGN(dst, aBytes + bBytes);
+    ta.SetValidRow(rb);  ta.SetValidCol(CC);
+    tb.SetValidRow(1);   tb.SetValidCol(CC);
     dst.SetValidRow(rb); dst.SetValidCol(CC);
-    af.SetValidRow(rb); af.SetValidCol(CC);
-    bf.SetValidRow(1);  bf.SetValidCol(CC);
 
     GA ga(const_cast<__gm__ data_T*>(a), SA(rb));
     GB gb(const_cast<__gm__ data_T*>(b));
@@ -207,6 +213,11 @@ AICORE inline void bcast_col_block(__gm__ const data_T* a, __gm__ const data_T* 
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
     if constexpr (sizeof(data_T) == 2) {
+        TF af; TBF bf;
+        TASSIGN(af, aBytes + bBytes + dstBytes);
+        TASSIGN(bf, aBytes + bBytes + dstBytes * 2);
+        af.SetValidRow(rb); af.SetValidCol(CC);
+        bf.SetValidRow(1);  bf.SetValidCol(CC);
         TCVT(af, ta, RoundMode::CAST_RINT);
         TCVT(bf, tb, RoundMode::CAST_RINT);
         pipe_barrier(PIPE_V);                 // RAW: expand-mul reads the just-converted af/bf
@@ -227,7 +238,14 @@ AICORE inline void bcast_col_inline(__gm__ const data_T* a, __gm__ const data_T*
                                     __gm__ float* res, unsigned lane, unsigned nlanes) {
     constexpr unsigned CC = CONFIG_T::Cc;
     constexpr unsigned Rr = CONFIG_T::Rr;
-    constexpr unsigned RB = (BCAST_TILECAP / CC) ? (BCAST_TILECAP / CC) : 1;  // rows per block
+    constexpr unsigned BLK = 32u / sizeof(data_T);
+    constexpr unsigned CC_PAD = align_up(CC, BLK);
+    // Derive RB from 32B-aligned CC_PAD so UB footprint stays bounded and RB <= 512 < 4096
+    // even when CC == 1 (BCAST_TILECAP / 1 == 4096 would fail TLOAD Rows < 4096).
+    // For fp16 with CC_PAD >= 2048 (CC in [2033, 2048]), pto-isa TCvtTail encodes
+    // dstRepeatStride = CC_PAD / 8 in uint8_t (>= 256 wraps), so cap RB to 1 row.
+    constexpr unsigned RB_RAW = (BCAST_TILECAP / CC_PAD) ? (BCAST_TILECAP / CC_PAD) : 1u;
+    constexpr unsigned RB = (sizeof(data_T) == 2 && CC_PAD >= 2048u) ? 1u : RB_RAW;
     constexpr unsigned total_rows = CONFIG_T::Outer * Rr;
     // Flatten the (group, row) space and split it across lanes so OUTER==1 (single big
     // group, e.g. rms_norm) still uses every core. A block never crosses a group boundary
@@ -312,7 +330,17 @@ AICORE inline void bcast_scalar_inline(__gm__ const data_T* a, __gm__ const data
 
     constexpr unsigned cpg = (Inner + TILE - 1) / TILE;  // chunks per group
     constexpr unsigned total = CONFIG_T::Outer * cpg;
+    // Align lane starts to a BCAST_LINE_ELEMS float boundary (mirroring bcast_col_inline)
+    // so adjacent Vector cores never clobber a shared cache line. When Inner is already
+    // a multiple of BCAST_LINE_ELEMS (ALIGN_GROUPS == 1), chunks within a group stay
+    // parallel (ALIGN_UNITS == 1); otherwise round lane chunks to whole ALIGN_GROUPS
+    // groups (cpg * ALIGN_GROUPS units), covering both cpg == 1 and cpg > 1.
+    constexpr unsigned INNER_LOWBIT = Inner & (~Inner + 1u);
+    constexpr unsigned ALIGN_GROUPS =
+        BCAST_LINE_ELEMS / (INNER_LOWBIT < BCAST_LINE_ELEMS ? INNER_LOWBIT : BCAST_LINE_ELEMS);
+    constexpr unsigned ALIGN_UNITS = (ALIGN_GROUPS > 1u) ? (cpg * ALIGN_GROUPS) : 1u;
     unsigned chunk = (total + nlanes - 1) / nlanes;
+    chunk = (chunk + ALIGN_UNITS - 1) / ALIGN_UNITS * ALIGN_UNITS;
     unsigned start = lane * chunk;
     unsigned end = (start + chunk) < total ? (start + chunk) : total;
     for (unsigned u = start; u < end; ++u) {

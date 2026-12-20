@@ -122,6 +122,16 @@ BROADCAST_CASES = [
     # last lane over-reads past the operand buffer (was NaN before the runtime-dim fix).
     ("bsd, d -> bsd",     (2, 16, 512),  (512,)),       # rms_norm Cc=512, Rr=32 over ~8 lanes
     ("bshd, sd -> bshd",  (4, 32, 8, 64),(32, 64)),     # rope Cc=64, Outer=128, multi-lane
+    # Unaligned Cc (not 32B-aligned, plus Cc=1 where BCAST_TILECAP/Cc would hit 4096)
+    # and scalar mode with cpg=1, Inner < BCAST_LINE_ELEMS (multi-core cache-line race).
+    ("bsd, d -> bsd",     (2, 16, 1),    (1,)),         # mode 0, Cc=1 (RB from CC_PAD < 4096)
+    ("bsd, d -> bsd",     (2, 16, 12),   (12,)),        # mode 0, Cc=12 (unaligned fp32/fp16)
+    ("bsd, d -> bsd",     (2, 16, 20),   (20,)),        # mode 0, Cc=20 (unaligned fp32/fp16)
+    ("bsd, d -> bsd",     (1, 4, 2040),  (2040,)),      # mode 0, fp16 CC_PAD=2048 -> RB capped to 1
+    ("hqk, h -> hqk",     (64, 4, 4),    (64,)),        # mode 1, cpg=1, Inner=16 < BCAST_LINE_ELEMS
+    ("hqk, h -> hqk",     (256, 4, 4),   (256,)),       # mode 1, cpg=1, multi-lane Outer > ALIGN_UNITS
+    ("hqk, h -> hqk",     (32, 3, 5),    (32,)),        # mode 1, cpg=1, odd Inner=15 < BCAST_LINE_ELEMS
+    ("hq, h -> hq",       (20, 4100),    (20,)),        # mode 1, cpg=2, unaligned Inner > TILE
 ]
 
 
